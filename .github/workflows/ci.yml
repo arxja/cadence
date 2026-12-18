@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CI: true
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Typecheck, lint, test, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          # Required by Turborepo's git filters and any `--filter=[base]` usage.
+          fetch-depth: 0
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6.1.0
+        with:
+          # Version is read from package.json#packageManager ("pnpm@12.29.0").
+          # Do not pass `version:` here — setting both errors with
+          # "multiple versions of pnpm specified".
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ">=26.0.0"
+          check-latest: true
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Restore Turborepo cache
+        id: turbo-cache-restore
+        uses: actions/cache/restore@v6
+        with:
+          path: .turbo
+          key: ${{ runner.os }}-turbo-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-turbo-
+
+      - name: Typecheck
+        run: pnpm turbo run typecheck --continue
+
+      - name: Lint
+        run: pnpm turbo run lint --continue
+
+      - name: Test
+        run: pnpm turbo run test --continue
+
+      - name: Build
+        run: pnpm turbo run build
+
+      - name: Save Turborepo cache
+        if: always() && steps.turbo-cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .turbo
+          key: ${{ steps.turbo-cache-restore.outputs.cache-primary-key }}
