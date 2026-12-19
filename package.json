@@ -3,16 +3,20 @@
   "private": true,
   "packageManager": "pnpm@12.29.0",
   "engines": {
-    "node": ">=24"
+    "node": ">=24.15.0"
   },
   "scripts": {
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
-    "lint": "turbo run lint",
+    "lint": "eslint .",
     "dev": "turbo run dev --parallel"
   },
   "devDependencies": {
+    "@antfu/eslint-config": "catalog:",
+    "eslint": "catalog:",
+    "eslint-plugin-slop": "catalog:",
+    "eslint-plugin-sonarjs": "catalog:",
     "turbo": "catalog:",
     "typescript": "catalog:"
   }

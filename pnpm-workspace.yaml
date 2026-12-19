@@ -1,9 +1,22 @@
-packages:
-  - "apps/*"
-  - "packages/*"
-
+ignoreWorkspaceRootCheck: true
 catalogMode: prefer
+minimumReleaseAgeExcludePrune: true
+trustPolicy: no-downgrade
+
+update:
+  ignoreDeps:
+    - typescript@7
+
+shellEmulator: true
+
+packages:
+  - 'apps/*'
+  - 'packages/*'
 
 catalog:
-    "turbo": "^2.11.13"
-    "typescript": "^7.0.2"
+  '@antfu/eslint-config': ^10.0.0
+  eslint: ^10.15.0
+  eslint-plugin-slop: ^0.1.3
+  eslint-plugin-sonarjs: ^4.2.2
+  turbo: ^2.11.13
+  typescript: ^6.0.3
