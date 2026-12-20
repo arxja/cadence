@@ -9,3 +9,4 @@ reports/
 .env.local
 .DS_Store
 plan/
+.agents/skills
