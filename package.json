@@ -1,5 +1,5 @@
 {
-  "name": "plain",
+  "name": "cadence",
   "private": true,
   "packageManager": "pnpm@12.29.0",
   "engines": {
@@ -8,16 +8,19 @@
   "scripts": {
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
-    "test": "turbo run test",
+    "test": "vitest run",
     "lint": "eslint .",
-    "dev": "turbo run dev --parallel"
+    "dev": "turbo run dev --parallel",
+    "check": "pnpm run lint && pnpm run typecheck && pnpm run test"
   },
   "devDependencies": {
     "@antfu/eslint-config": "catalog:",
+    "@types/node": "catalog:",
     "eslint": "catalog:",
     "eslint-plugin-slop": "catalog:",
     "eslint-plugin-sonarjs": "catalog:",
     "turbo": "catalog:",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "vitest": "catalog:"
   }
 }
