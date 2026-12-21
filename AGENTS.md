@@ -21,10 +21,11 @@ not in the milestone, stop and say so; do not add it.
 - No balance column. Balances are derived from entries.
 - Do not swallow errors. Do not retry without backoff. Do not trust event order.
 - Do not weaken or skip a test to make it pass. Test edits require human approval.
+- Shared dev/- dependencies will be installed in root to prevent duplication
 
 ## Before proposing a change
 
-- `pnpm typecheck && pnpm test && pnpm lint` green
+- `pnpm run check` green
 
 ## Hand-written (not delegated)
 
