@@ -8,6 +8,11 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@cadence/domain": "workspace:*"
+    "@cadence/db": "workspace:*",
+    "@cadence/domain": "workspace:*",
+    "drizzle-orm": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:"
   }
 }
