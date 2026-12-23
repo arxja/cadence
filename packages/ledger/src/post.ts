@@ -1,10 +1,12 @@
+import type { Clock, Money } from '@cadence/domain'
 import { db } from '@cadence/db'
 import { ledgerEntries, ledgerTransactions } from '@cadence/db/src/schema'
+import { SystemClock } from '@cadence/domain'
 
 export interface LedgerLine {
   accountId: string
   direction: 'debit' | 'credit'
-  amount: bigint
+  amount: Money
 }
 
 export async function postTransaction(
@@ -12,6 +14,7 @@ export async function postTransaction(
   memo: string | undefined,
   lines: LedgerLine[],
   effectiveAt?: Date,
+  clock: Clock = new SystemClock(),
 ): Promise<string> {
   let debitSum = 0n
   let creditSum = 0n
@@ -41,7 +44,7 @@ export async function postTransaction(
       .values({
         tenantId,
         memo,
-        effectiveAt: effectiveAt ?? new Date(),
+        effectiveAt: effectiveAt ?? clock.now(),
       })
       .returning({ id: ledgerTransactions.id })
 

@@ -57,6 +57,40 @@ describe('ledger Invariants (M1 Core)', () => {
     )
   })
 
+  it('i1-database-boundary: direct db transaction with unbalanced entries rejects at commit', async () => {
+    const tenantId = randomUUID()
+
+    const [acc1] = await db.insert(ledgerAccounts).values({
+      tenantId,
+      code: '1099',
+      name: 'Cash DB Test',
+      type: 'asset',
+    }).returning({ id: ledgerAccounts.id })
+
+    if (!acc1)
+      throw new Error('Failed to create account')
+
+    await expect(
+      db.transaction(async (tx: any) => {
+        const [txRec] = await tx.insert(ledgerTransactions).values({
+          tenantId,
+          memo: 'Unbalanced direct tx',
+        }).returning({ id: ledgerTransactions.id })
+
+        if (!txRec)
+          throw new Error('Failed to create transaction')
+
+        await tx.insert(ledgerEntries).values({
+          tenantId,
+          transactionId: txRec.id,
+          accountId: acc1.id,
+          direction: 'debit',
+          amount: 500n,
+        })
+      }),
+    ).rejects.toThrow()
+  })
+
   it('i2: derived balance equals sum of entries with no balance column', async () => {
     const tenantId = randomUUID()
 
@@ -130,9 +164,9 @@ describe('ledger Invariants (M1 Core)', () => {
       }
     }
 
-    await expectAppendOnly(db.execute(sql`update ${ledgerEntries} set amount = 200 where transaction_id = ${txId}`))
-    await expectAppendOnly(db.execute(sql`delete from ${ledgerEntries} where transaction_id = ${txId}`))
-    await expectAppendOnly(db.execute(sql`update ${ledgerTransactions} set memo = 'changed' where id = ${txId}`))
-    await expectAppendOnly(db.execute(sql`delete from ${ledgerTransactions} where id = ${txId}`))
+    await expectAppendOnly(db.execute(sql`update ${ledgerEntries} set amount = 200 where tenant_id = ${tenantId} and transaction_id = ${txId}`))
+    await expectAppendOnly(db.execute(sql`delete from ${ledgerEntries} where tenant_id = ${tenantId} and transaction_id = ${txId}`))
+    await expectAppendOnly(db.execute(sql`update ${ledgerTransactions} set memo = 'changed' where tenant_id = ${tenantId} and id = ${txId}`))
+    await expectAppendOnly(db.execute(sql`delete from ${ledgerTransactions} where tenant_id = ${tenantId} and id = ${txId}`))
   })
 })
