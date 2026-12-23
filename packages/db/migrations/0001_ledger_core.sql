@@ -1,20 +1,24 @@
 CREATE TABLE IF NOT EXISTS ledger_accounts (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    id uuid DEFAULT gen_random_uuid(),
     tenant_id uuid NOT NULL,
     code varchar(64) NOT NULL,
     name varchar(255) NOT NULL,
     type varchar(32) NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT ledger_accounts_id_tenant_uq UNIQUE (id, tenant_id)
 );
 
 CREATE INDEX IF NOT EXISTS ledger_accounts_tenant_code_idx ON ledger_accounts (tenant_id, code);
 
 CREATE TABLE IF NOT EXISTS ledger_transactions (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    id uuid DEFAULT gen_random_uuid(),
     tenant_id uuid NOT NULL,
     memo text,
     effective_at timestamp with time zone DEFAULT now() NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY (id),
+    CONSTRAINT ledger_transactions_id_tenant_uq UNIQUE (id, tenant_id)
 );
 
 CREATE INDEX IF NOT EXISTS ledger_transactions_tenant_idx ON ledger_transactions (tenant_id);
@@ -22,10 +26,12 @@ CREATE INDEX IF NOT EXISTS ledger_transactions_tenant_idx ON ledger_transactions
 CREATE TABLE IF NOT EXISTS ledger_entries (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id uuid NOT NULL,
-    transaction_id uuid NOT NULL REFERENCES ledger_transactions(id) ON DELETE RESTRICT,
-    account_id uuid NOT NULL REFERENCES ledger_accounts(id) ON DELETE RESTRICT,
-    direction varchar(16) NOT NULL,
-    amount bigint NOT NULL
+    transaction_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    direction varchar(16) NOT NULL CHECK (direction IN ('debit', 'credit')),
+    amount bigint NOT NULL,
+    FOREIGN KEY (tenant_id, transaction_id) REFERENCES ledger_transactions(tenant_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, account_id) REFERENCES ledger_accounts(tenant_id, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS ledger_entries_tenant_idx ON ledger_entries (tenant_id);
@@ -90,6 +96,8 @@ BEGIN
         IF unbalanced_id IS NOT NULL THEN
             RAISE EXCEPTION 'Unbalanced transaction %: sum of debits must equal sum of credits', unbalanced_id;
         END IF;
+
+        DELETE FROM _tx_to_check;
     END IF;
     RETURN NULL;
 END;
