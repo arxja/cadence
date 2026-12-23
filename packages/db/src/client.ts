@@ -48,12 +48,7 @@ export const sqlClient = sqlClientInstance
  */
 export async function withTenant<T>(tenantId: string, fn: (txClient: typeof db) => Promise<T>): Promise<T> {
   return await db.transaction(async (tx: any) => {
-    try {
-      await tx.execute(sql`SET LOCAL app.current_tenant_id = ${tenantId}`)
-    }
-    catch {
-      // Ignore if set local is not supported in minimal pglite setup
-    }
+    await tx.execute(sql`SET LOCAL app.current_tenant_id = ${tenantId}`)
     return await fn(db)
   })
 }
