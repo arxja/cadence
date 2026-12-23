@@ -23,7 +23,7 @@ not in the milestone, stop and say so; do not add it.
 - Do not weaken or skip a test to make it pass. Test edits require human approval.
 - Shared dev/- dependencies will be installed in root to prevent duplication
 
-## Before proposing a change
+## Before setting an implementation done
 
 - `pnpm run check` green
 

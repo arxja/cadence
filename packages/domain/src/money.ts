@@ -32,8 +32,12 @@ export function multiplyByFraction(
     return quotient as Money
 
   // Handle rounding half-up
-  const absRemainder = remainder < 0n ? -remainder : remainder
-  const absDenominator = denominator < 0n ? -denominator : denominator
+  const absRemainder = remainder < 0n
+    ? -remainder
+    : remainder
+  const absDenominator = denominator < 0n
+    ? -denominator
+    : denominator
 
   // Check if absRemainder * 2 >= absDenominator
   const doubleRemainder = absRemainder * 2n

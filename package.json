@@ -11,14 +11,16 @@
     "test": "vitest run",
     "lint": "eslint .",
     "dev": "turbo run dev --parallel",
-    "check": "pnpm run lint && pnpm run typecheck && pnpm run test"
+    "check": "pnpm run typecheck && pnpm run test && pnpm run lint"
   },
   "devDependencies": {
     "@antfu/eslint-config": "catalog:",
+    "@electric-sql/pglite": "catalog:",
     "@types/node": "catalog:",
     "eslint": "catalog:",
     "eslint-plugin-slop": "catalog:",
     "eslint-plugin-sonarjs": "catalog:",
+    "fast-check": "catalog:",
     "turbo": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

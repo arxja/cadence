@@ -10,10 +10,12 @@
     "db:migrate": "tsx src/migrate.ts"
   },
   "dependencies": {
+    "@electric-sql/pglite": "catalog:",
     "drizzle-orm": "catalog:",
     "postgres": "catalog:"
   },
   "devDependencies": {
+    "@types/node": "catalog:",
     "drizzle-kit": "catalog:"
   }
 }
