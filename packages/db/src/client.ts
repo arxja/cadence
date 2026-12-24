@@ -20,15 +20,18 @@ let sqlClientInstance: any
 if (usePglite) {
   const client = new PGlite()
   await client.waitReady
-  const migrationSqlPath = path.resolve(__dirname, '../migrations/0001_ledger_core.sql')
-  if (fs.existsSync(migrationSqlPath)) {
-    const migrationSql = fs.readFileSync(migrationSqlPath, 'utf8')
-    try {
-      await client.exec(migrationSql)
-    }
-    catch (err: unknown) {
-      console.error('Failed to apply PGlite migration:', err)
-      throw err
+  const migrationsDir = path.resolve(__dirname, '../migrations')
+  if (fs.existsSync(migrationsDir)) {
+    const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort()
+    for (const file of files) {
+      const migrationSql = fs.readFileSync(path.join(migrationsDir, file), 'utf8')
+      try {
+        await client.exec(migrationSql)
+      }
+      catch (err: unknown) {
+        console.error(`Failed to apply PGlite migration ${file}:`, err)
+        throw err
+      }
     }
   }
   sqlClientInstance = client
@@ -46,9 +49,9 @@ export const sqlClient = sqlClientInstance
 /**
  * Run a function under a tenant context using session/transaction-local configuration or RLS setup.
  */
-export async function withTenant<T>(tenantId: string, fn: (txClient: typeof db) => Promise<T>): Promise<T> {
+export async function withTenant<T>(tenantId: string, fn: (txClient: any) => Promise<T>): Promise<T> {
   return await db.transaction(async (tx: any) => {
     await tx.execute(sql`SET LOCAL app.current_tenant_id = ${tenantId}`)
-    return await fn(db)
+    return await fn(tx)
   })
 }
