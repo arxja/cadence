@@ -34,6 +34,7 @@ if (usePglite) {
       }
     }
   }
+  await client.exec('SET ROLE app_user')
   sqlClientInstance = client
   dbInstance = drizzlePglite(client, { schema })
 }
@@ -51,7 +52,7 @@ export const sqlClient = sqlClientInstance
  */
 export async function withTenant<T>(tenantId: string, fn: (txClient: any) => Promise<T>): Promise<T> {
   return await db.transaction(async (tx: any) => {
-    await tx.execute(sql`SET LOCAL app.current_tenant_id = ${tenantId}`)
+    await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`)
     return await fn(tx)
   })
 }
