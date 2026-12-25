@@ -1,9 +1,8 @@
 import { db, withTenant } from '@cadence/db'
-import { customers, tenants, plans, prices } from '@cadence/db/src/schema'
-import { describe, it, expect } from 'vitest'
-import { sql } from 'drizzle-orm'
+import { customers, plans, prices, tenants } from '@cadence/db/src/schema'
+import { describe, expect, it } from 'vitest'
 
-describe('M2 Tenancy & Catalog RLS Tests', () => {
+describe('m2 tenancy and catalog RLS tests', () => {
   const tenantAId = '11111111-1111-1111-1111-111111111111'
   const tenantBId = '22222222-2222-2222-2222-222222222222'
 
