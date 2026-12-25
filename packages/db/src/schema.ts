@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { bigint, foreignKey, index, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core'
+import { bigint, check, foreignKey, index, pgTable, text, timestamp, unique, uuid, varchar } from 'drizzle-orm/pg-core'
 
 export const tenants = pgTable('tenants', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -35,19 +35,24 @@ export const plans = pgTable('plans', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, table => [
   index('plans_tenant_idx').on(table.tenantId),
+  unique('plans_id_tenant_uq').on(table.id, table.tenantId),
 ])
 
 export const prices = pgTable('prices', {
   id: uuid('id').primaryKey().defaultRandom(),
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
-  planId: uuid('plan_id').notNull().references(() => plans.id, { onDelete: 'cascade' }),
+  planId: uuid('plan_id').notNull(),
   unitAmount: bigint('unit_amount', { mode: 'bigint' }).notNull(),
   currency: varchar('currency', { length: 3 }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, table => [
   index('prices_tenant_idx').on(table.tenantId),
   index('prices_plan_idx').on(table.planId),
-  sql`CHECK (${table.unitAmount} >= 0)`,
+  foreignKey({
+    columns: [table.tenantId, table.planId],
+    foreignColumns: [plans.tenantId, plans.id],
+  }).onDelete('cascade'),
+  check('prices_unit_amount_nonnegative', sql`${table.unitAmount} >= 0`),
 ])
 
 export const idempotencyKeys = pgTable('idempotency_keys', {
