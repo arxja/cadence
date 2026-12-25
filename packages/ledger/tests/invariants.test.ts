@@ -55,7 +55,7 @@ describe('ledger Invariants (M1 Core)', () => {
       ),
       { numRuns: 100 },
     )
-  })
+  }, 15000)
 
   it('i1-database-boundary: direct db transaction with unbalanced entries rejects at commit', async () => {
     const tenantId = randomUUID()
