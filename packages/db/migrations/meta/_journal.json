@@ -8,6 +8,13 @@
       "when": 1700000000000,
       "tag": "0001_ledger_core",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1700000001000,
+      "tag": "0002_tenancy_and_catalog",
+      "breakpoints": true
     }
   ]
 }

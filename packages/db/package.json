@@ -2,6 +2,12 @@
   "name": "@cadence/db",
   "type": "module",
   "private": true,
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": "./src/schema.ts",
+    "./src/schema": "./src/schema.ts",
+    "./src/*": "./src/*"
+  },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "scripts": {
