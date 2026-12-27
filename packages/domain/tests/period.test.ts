@@ -1,9 +1,9 @@
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { calculatePeriod } from '../src/period'
+import { addInterval, calculatePeriod } from '../src/period'
 
 describe('period calculation & time semantics', () => {
-  it('handles month-end anchoring (Jan 31 -> Feb 28/29 -> Mar 31)', () => {
+  it('handles month-end anchoring (Jan 31 -> Feb 28/29 -> Mar 31, and Apr 30 -> May 31)', () => {
     // 2023 is non-leap year: Jan 31, 2023 -> Feb 28, 2023 -> Mar 31, 2023
     const jan31 = new Date(Date.UTC(2023, 0, 31, 12, 0, 0))
     const p0 = calculatePeriod(jan31, 'UTC', 0)
@@ -24,6 +24,26 @@ describe('period calculation & time semantics', () => {
     const p1Leap = calculatePeriod(jan31Leap, 'UTC', 1)
     expect(p1Leap.start.getUTCMonth()).toBe(1) // February
     expect(p1Leap.start.getUTCDate()).toBe(29)
+
+    // April 30 (month end) -> May 31 (month end)
+    const apr30 = new Date(Date.UTC(2023, 3, 30, 12, 0, 0))
+    const pMay = calculatePeriod(apr30, 'UTC', 1)
+    expect(pMay.start.getUTCMonth()).toBe(4) // May
+    expect(pMay.start.getUTCDate()).toBe(31)
+  })
+
+  it('validates periodsToAdd rejects non-finite integers with RangeError', () => {
+    const d = new Date()
+    expect(() => addInterval(d, 'UTC', Number.NaN)).toThrow(RangeError)
+    expect(() => addInterval(d, 'UTC', Number.POSITIVE_INFINITY)).toThrow(RangeError)
+    expect(() => addInterval(d, 'UTC', 1.5)).toThrow(RangeError)
+  })
+
+  it('preserves milliseconds and exact instant on zero periodsToAdd', () => {
+    const anchor = new Date('2023-01-15T12:34:56.789Z')
+    const res = addInterval(anchor, 'UTC', 0)
+    expect(res.getTime()).toBe(anchor.getTime())
+    expect(res.getUTCMilliseconds()).toBe(789)
   })
 
   it('i7: Contiguous periods property test (no gap, no overlap across timezones and month-ends)', () => {

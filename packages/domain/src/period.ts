@@ -61,9 +61,10 @@ function localToUtc(
   hour: number,
   minute: number,
   second: number,
+  millisecond: number,
   timeZone: string,
 ): Date {
-  let utcMs = Date.UTC(year, month - 1, day, hour, minute, second)
+  let utcMs = Date.UTC(year, month - 1, day, hour, minute, second, millisecond)
   let date = timestampToDate(utcMs)
 
   for (let i = 0; i < 2; i++) {
@@ -77,7 +78,7 @@ function localToUtc(
     date = timestampToDate(utcMs)
   }
 
-  return date
+  return timestampToDate(date.getTime() - date.getUTCMilliseconds() + millisecond)
 }
 
 export function addInterval(
@@ -86,7 +87,16 @@ export function addInterval(
   periodsToAdd: number,
   interval: Interval = 'month',
 ): Date {
+  if (!Number.isFinite(periodsToAdd) || !Number.isInteger(periodsToAdd)) {
+    throw new RangeError('periodsToAdd must be a finite integer')
+  }
+
+  if (periodsToAdd === 0) {
+    return new Date(anchorDate.getTime())
+  }
+
   const local = parseLocalDateTime(anchorDate, timeZone)
+  const anchorMs = anchorDate.getMilliseconds()
   let targetYear = local.year
   let targetMonth = local.month
   const anchorDay = local.day
@@ -100,8 +110,15 @@ export function addInterval(
     targetYear += periodsToAdd
   }
 
+  const isAnchorMonthEnd = anchorDay === getDaysInMonth(local.year, local.month)
   const maxDays = getDaysInMonth(targetYear, targetMonth)
-  const targetDay = Math.min(anchorDay, maxDays)
+  let targetDay = anchorDay
+  if (isAnchorMonthEnd) {
+    targetDay = maxDays
+  }
+  else {
+    targetDay = Math.min(anchorDay, maxDays)
+  }
 
   return localToUtc(
     targetYear,
@@ -110,6 +127,7 @@ export function addInterval(
     local.hour,
     local.minute,
     local.second,
+    anchorMs,
     timeZone,
   )
 }
