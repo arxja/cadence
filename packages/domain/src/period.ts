@@ -112,13 +112,9 @@ export function addInterval(
 
   const isAnchorMonthEnd = anchorDay === getDaysInMonth(local.year, local.month)
   const maxDays = getDaysInMonth(targetYear, targetMonth)
-  let targetDay = anchorDay
-  if (isAnchorMonthEnd) {
-    targetDay = maxDays
-  }
-  else {
-    targetDay = Math.min(anchorDay, maxDays)
-  }
+  const targetDay = isAnchorMonthEnd
+    ? maxDays
+    : Math.min(anchorDay, maxDays)
 
   return localToUtc(
     targetYear,
