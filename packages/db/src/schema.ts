@@ -122,3 +122,57 @@ export const ledgerEntries = pgTable('ledger_entries', {
   }).onDelete('restrict'),
   sql`CHECK (${table.direction} IN ('debit', 'credit'))`,
 ])
+
+export const invoices = pgTable('invoices', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  customerId: uuid('customer_id').notNull().references(() => customers.id, { onDelete: 'restrict' }),
+  subscriptionId: uuid('subscription_id'),
+  status: varchar('status', { length: 32 }).notNull().default('draft'),
+  currency: varchar('currency', { length: 3 }).notNull(),
+  amountDue: bigint('amount_due', { mode: 'bigint' }).notNull().default(0n),
+  amountPaid: bigint('amount_paid', { mode: 'bigint' }).notNull().default(0n),
+  dueDate: timestamp('due_date', { withTimezone: true }),
+  periodStart: timestamp('period_start', { withTimezone: true }),
+  periodEnd: timestamp('period_end', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, table => [
+  index('invoices_tenant_idx').on(table.tenantId),
+  index('invoices_customer_idx').on(table.customerId),
+  unique('invoices_id_tenant_uq').on(table.id, table.tenantId),
+])
+
+export const invoiceLineItems = pgTable('invoice_line_items', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  invoiceId: uuid('invoice_id').notNull(),
+  description: text('description').notNull(),
+  unitAmount: bigint('unit_amount', { mode: 'bigint' }).notNull(),
+  quantity: bigint('quantity', { mode: 'bigint' }).notNull(),
+  amount: bigint('amount', { mode: 'bigint' }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, table => [
+  index('invoice_line_items_tenant_idx').on(table.tenantId),
+  index('invoice_line_items_invoice_idx').on(table.invoiceId),
+  foreignKey({
+    columns: [table.tenantId, table.invoiceId],
+    foreignColumns: [invoices.tenantId, invoices.id],
+  }).onDelete('cascade'),
+])
+
+export const creditNotes = pgTable('credit_notes', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  invoiceId: uuid('invoice_id').notNull(),
+  amount: bigint('amount', { mode: 'bigint' }).notNull(),
+  reason: text('reason'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, table => [
+  index('credit_notes_tenant_idx').on(table.tenantId),
+  index('credit_notes_invoice_idx').on(table.invoiceId),
+  foreignKey({
+    columns: [table.tenantId, table.invoiceId],
+    foreignColumns: [invoices.tenantId, invoices.id],
+  }).onDelete('restrict'),
+])
