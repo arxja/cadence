@@ -15,6 +15,13 @@
       "when": 1700000001000,
       "tag": "0002_tenancy_and_catalog",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1700000002000,
+      "tag": "0003_invoicing",
+      "breakpoints": true
     }
   ]
 }

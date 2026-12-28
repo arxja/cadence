@@ -15,6 +15,7 @@ export async function postTransaction(
   lines: LedgerLine[],
   effectiveAt?: Date,
   clock: Clock = new SystemClock(),
+  client: any = db,
 ): Promise<string> {
   let debitSum = 0n
   let creditSum = 0n
@@ -38,7 +39,7 @@ export async function postTransaction(
     throw new Error(`Unbalanced transaction: debits (${debitSum}) must equal credits (${creditSum})`)
   }
 
-  return await db.transaction(async (tx: any) => {
+  const executePost = async (tx: any) => {
     const [txRecord] = await tx
       .insert(ledgerTransactions)
       .values({
@@ -65,5 +66,12 @@ export async function postTransaction(
     }
 
     return txRecord.id
-  })
+  }
+
+  if (client === db) {
+    return await db.transaction(async (tx: any) => await executePost(tx))
+  }
+  else {
+    return await executePost(client)
+  }
 }

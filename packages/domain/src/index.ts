@@ -1,4 +1,5 @@
 export * from './clock'
+export * from './invoice'
 export * from './money'
 export * from './period'
 export * from './subscription'
