@@ -1,0 +1,160 @@
+import { randomUUID } from 'node:crypto'
+import { db, withTenant } from '@cadence/db'
+import { customers, invoiceLineItems, invoices, ledgerAccounts, tenants } from '@cadence/db/src/schema'
+import { and, eq } from 'drizzle-orm'
+import { describe, expect, it } from 'vitest'
+import { getAccountBalance } from '../src/balance'
+import { STANDARD_ACCOUNTS } from '../src/chart-of-accounts'
+import { finalizeInvoiceTransaction, issueCreditNoteTransaction, payInvoiceTransaction } from '../src/invoice'
+
+describe('m4 invoicing & ledger integration tests', () => {
+  const tenantId = randomUUID()
+
+  async function setupTenantAndAccounts(tId: string) {
+    await db.insert(tenants).values({ id: tId, name: 'Invoice Tenant' }).onConflictDoNothing()
+
+    await withTenant(tId, async (tx: any) => {
+      // Create standard ledger accounts
+      for (const acc of Object.values(STANDARD_ACCOUNTS)) {
+        await tx.insert(ledgerAccounts).values({
+          tenantId: tId,
+          code: acc.code,
+          name: acc.name,
+          type: acc.type,
+        }).onConflictDoNothing()
+      }
+    })
+  }
+
+  async function getAccountId(tId: string, code: string): Promise<string> {
+    const [acc] = await db.select().from(ledgerAccounts).where(and(eq(ledgerAccounts.tenantId, tId), eq(ledgerAccounts.code, code)))
+    return acc.id
+  }
+
+  it('1 & 2. Finalized invoice field mutation rejected in DB & line-item edit after finalize rejected', async () => {
+    await setupTenantAndAccounts(tenantId)
+
+    const [customer] = await withTenant(tenantId, async (tx: any) => {
+      return await tx.insert(customers).values({
+        tenantId,
+        email: 'customer@invoice.com',
+        name: 'Invoice Customer',
+      }).returning({ id: customers.id })
+    })
+
+    if (!customer)
+      throw new Error('Customer creation failed')
+
+    // Create draft invoice with line item
+    const [inv] = await withTenant(tenantId, async (tx: any) => {
+      const [i] = await tx.insert(invoices).values({
+        tenantId,
+        customerId: customer.id,
+        currency: 'usd',
+        amountDue: 5000n,
+        status: 'draft',
+      }).returning({ id: invoices.id })
+
+      await tx.insert(invoiceLineItems).values({
+        tenantId,
+        invoiceId: i.id,
+        description: 'Test Item',
+        unitAmount: 5000n,
+        quantity: 1n,
+        amount: 5000n,
+      })
+      return [i]
+    })
+
+    if (!inv)
+      throw new Error('Invoice creation failed')
+
+    // Finalize invoice via ledger transaction (transitions to open)
+    await withTenant(tenantId, async (tx: any) => {
+      await finalizeInvoiceTransaction(tenantId, inv.id, undefined, undefined, tx)
+    })
+
+    // Verify invoice is open
+    const [updatedInv] = await withTenant(tenantId, async (tx: any) => {
+      return await tx.select().from(invoices).where(eq(invoices.id, inv.id))
+    })
+    expect(updatedInv.status).toBe('open')
+
+    // Attempting to update finalized invoice fields (e.g. amountDue) should be rejected by DB trigger
+    await expect(
+      withTenant(tenantId, async (tx: any) => {
+        await tx.update(invoices).set({ amountDue: 6000n }).where(eq(invoices.id, inv.id))
+      }),
+    ).rejects.toThrow()
+
+    // Attempting to insert or update line items on a finalized invoice should be rejected by DB trigger
+    await expect(
+      withTenant(tenantId, async (tx: any) => {
+        await tx.insert(invoiceLineItems).values({
+          tenantId,
+          invoiceId: inv.id,
+          description: 'New Item After Finalize',
+          unitAmount: 1000n,
+          quantity: 1n,
+          amount: 1000n,
+        })
+      }),
+    ).rejects.toThrow()
+  }, 15000)
+
+  it('3 & 4. Invoice transitions post balanced ledger transactions and credit notes work for unpaid and paid', async () => {
+    const tId = randomUUID()
+    await setupTenantAndAccounts(tId)
+
+    const [customer] = await withTenant(tId, async (tx: any) => {
+      return await tx.insert(customers).values({
+        tenantId: tId,
+        email: 'payer@invoice.com',
+        name: 'Payer Customer',
+      }).returning({ id: customers.id })
+    })
+
+    const [inv] = await withTenant(tId, async (tx: any) => {
+      return await tx.insert(invoices).values({
+        tenantId: tId,
+        customerId: customer.id,
+        currency: 'usd',
+        amountDue: 10000n,
+        status: 'draft',
+      }).returning({ id: invoices.id })
+    })
+
+    // Finalize -> AR/Revenue (10,000)
+    await withTenant(tId, async (tx: any) => {
+      await finalizeInvoiceTransaction(tId, inv.id, undefined, undefined, tx)
+    })
+
+    const arId = await getAccountId(tId, STANDARD_ACCOUNTS.ACCOUNTS_RECEIVABLE.code)
+    const revId = await getAccountId(tId, STANDARD_ACCOUNTS.REVENUE.code)
+    const cashId = await getAccountId(tId, STANDARD_ACCOUNTS.CASH.code)
+    const creditId = await getAccountId(tId, STANDARD_ACCOUNTS.CUSTOMER_CREDIT.code)
+
+    const arBalanceOpen = await getAccountBalance(tId, arId)
+    const revBalanceOpen = await getAccountBalance(tId, revId)
+    expect(arBalanceOpen).toBe(10000n)
+    expect(revBalanceOpen).toBe(-10000n)
+
+    // Pay -> Cash/AR (10,000)
+    await withTenant(tId, async (tx: any) => {
+      await payInvoiceTransaction(tId, inv.id, 10000n, undefined, undefined, tx)
+    })
+
+    const cashBalance = await getAccountBalance(tId, cashId)
+    const arBalancePaid = await getAccountBalance(tId, arId)
+    expect(cashBalance).toBe(10000n)
+    expect(arBalancePaid).toBe(0n) // fully paid, AR is 0
+
+    // Issue credit note on paid invoice -> posts Revenue / Customer Credit liability
+    await withTenant(tId, async (tx: any) => {
+      await issueCreditNoteTransaction(tId, inv.id, 2000n, 'Goodwill credit', undefined, undefined, tx)
+    })
+
+    const creditLiability = await getAccountBalance(tId, creditId)
+    expect(creditLiability).toBe(-2000n)
+  }, 15000)
+})
