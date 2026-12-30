@@ -1,11 +1,19 @@
 import type { Clock, Money } from '@cadence/domain'
 import type { ProviderSim } from '@cadence/provider-sim'
+import { createHash } from 'node:crypto'
 import { db, withTenant } from '@cadence/db'
 import { invoices, payments } from '@cadence/db/src/schema'
 import { payInvoiceTransaction } from '@cadence/ledger'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import { prepareJson } from '../lib/money-codec'
 import { executeIdempotent } from '../middleware/idempotency'
+
+function providerKeyForAttempt(tenantId: string, invoiceId: string, attempt: number): string {
+  const digest = createHash('sha256')
+    .update(`${tenantId}:${invoiceId}:${attempt}`)
+    .digest('hex')
+  return `cadence:${digest}`
+}
 
 export async function chargeInvoice(params: {
   tenantId: string
@@ -35,6 +43,7 @@ export async function chargeInvoice(params: {
           .select()
           .from(invoices)
           .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+          .for('update')
 
         if (!inv) {
           return {
@@ -50,20 +59,67 @@ export async function chargeInvoice(params: {
           }
         }
 
-        const [existingPaymentForKey] = await tx
+        const [existingActivePayment] = await tx
+          .select()
+          .from(payments)
+          .where(and(
+            eq(payments.tenantId, tenantId),
+            eq(payments.invoiceId, invoiceId),
+            inArray(payments.status, ['pending', 'unknown', 'succeeded']),
+          ))
+
+        if (existingActivePayment) {
+          if (existingActivePayment.status === 'succeeded') {
+            return {
+              status: 200,
+              body: {
+                paymentId: existingActivePayment.id,
+                status: 'succeeded',
+                chargeId: existingActivePayment.providerChargeId,
+                amount: existingActivePayment.amount.toString(),
+                currency: existingActivePayment.currency,
+              },
+            }
+          }
+
+          const providerPayload = existingActivePayment.providerPayload as any
+          return {
+            status: 202,
+            body: {
+              paymentId: existingActivePayment.id,
+              status: 'unknown',
+              clientRef: providerPayload?.clientRef ?? existingActivePayment.idempotencyKey,
+              reason: providerPayload?.reason ?? 'provider_timeout',
+            },
+          }
+        }
+
+        const outstandingAmount = BigInt(inv.amountDue) - BigInt(inv.amountPaid)
+        if (amount !== outstandingAmount) {
+          return {
+            status: 400,
+            body: { error: 'amount_mismatch', expectedAmount: outstandingAmount.toString() },
+          }
+        }
+
+        if (currency !== inv.currency) {
+          return {
+            status: 400,
+            body: { error: 'currency_mismatch', expectedCurrency: inv.currency },
+          }
+        }
+
+        const priorPayments = await tx
           .select({ id: payments.id })
           .from(payments)
-          .where(and(eq(payments.tenantId, tenantId), eq(payments.idempotencyKey, idempotencyKey)))
-
-        const providerIdempotencyKey = existingPaymentForKey
-          ? `${idempotencyKey}:${clock.nowInstant()}`
-          : idempotencyKey
+          .where(and(eq(payments.tenantId, tenantId), eq(payments.invoiceId, invoiceId)))
+        const providerIdempotencyKey = providerKeyForAttempt(tenantId, invoiceId, priorPayments.length)
 
         const chargeRes = await provider.charge({
           tenantId,
           invoiceId,
           amount,
-          currency,
+          currency: inv.currency,
           idempotencyKey: providerIdempotencyKey,
         })
 
@@ -130,7 +186,7 @@ export async function chargeInvoice(params: {
             body: {
               paymentId: payRecord?.id,
               status: 'unknown',
-              clientRef: idempotencyKey,
+              clientRef: providerIdempotencyKey,
               reason: chargeRes.reason ?? 'provider_timeout',
             },
           }
