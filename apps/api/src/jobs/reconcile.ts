@@ -2,7 +2,7 @@ import type { Clock } from '@cadence/domain'
 import type { ProviderSim } from '@cadence/provider-sim'
 import { withTenant } from '@cadence/db'
 import { reconciliationRuns as reconciliationRunsTable, webhookInbox } from '@cadence/db/src/schema'
-import { eq } from 'drizzle-orm'
+import { and, eq, lte, or } from 'drizzle-orm'
 import { prepareJson } from '../lib/money-codec'
 import { parseIsoDate } from '../lib/time'
 import { settleInboxItem } from '../webhooks/processor'
@@ -45,8 +45,23 @@ export async function runReconciliation(params: {
           status: 'pending',
         }).onConflictDoNothing().returning({ id: webhookInbox.id })
 
-        if (insertedInbox?.id) {
-          const settled = await settleInboxItem(tx, tenantId, insertedInbox.id, { clock })
+        const inboxId = insertedInbox?.id ?? (await tx
+          .select({ id: webhookInbox.id })
+          .from(webhookInbox)
+          .where(and(
+            eq(webhookInbox.tenantId, tenantId),
+            eq(webhookInbox.eventId, ev.eventId),
+            or(
+              eq(webhookInbox.status, 'pending'),
+              and(
+                eq(webhookInbox.status, 'failed'),
+                lte(webhookInbox.nextRetryAt, clock.now()),
+              ),
+            ),
+          )))[0]?.id
+
+        if (inboxId) {
+          const settled = await settleInboxItem(tx, tenantId, inboxId, { clock })
           if (settled) {
             paymentsReconciled++
           }
