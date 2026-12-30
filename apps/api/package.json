@@ -6,7 +6,7 @@
   "types": "./src/index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "dev": "tsx watch src/index.ts"
+    "dev": "bun --watch src/index.ts"
   },
   "dependencies": {
     "@cadence/db": "workspace:*",
