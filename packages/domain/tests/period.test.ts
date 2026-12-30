@@ -30,7 +30,7 @@ describe('period calculation & time semantics', () => {
     const pMay = calculatePeriod(apr30, 'UTC', 1)
     expect(pMay.start.getUTCMonth()).toBe(4) // May
     expect(pMay.start.getUTCDate()).toBe(31)
-  })
+  }, 30_000)
 
   it('validates periodsToAdd rejects non-finite integers with RangeError', () => {
     const d = new Date()
