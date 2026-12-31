@@ -29,7 +29,9 @@ export function createChargesRouter(deps: { clock: Clock, provider: ProviderSim 
 
     try {
       amount = jsonToMoney(bodyRecord.amount)
-      currency = typeof bodyRecord.currency === 'string' ? bodyRecord.currency : 'USD'
+      currency = typeof bodyRecord.currency === 'string'
+        ? bodyRecord.currency
+        : 'USD'
     }
     catch (err: any) {
       return c.json({ error: 'invalid_money', message: err.message }, 400)
