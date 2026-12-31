@@ -1,8 +1,8 @@
 import type { Clock, Money } from '@cadence/domain'
 import { db } from '@cadence/db'
-import { creditNotes, invoices, ledgerAccounts } from '@cadence/db/src/schema'
+import { creditNotes, invoices, ledgerAccounts, paymentRefunds } from '@cadence/db/src/schema'
 import { SystemClock, transitionInvoice } from '@cadence/domain'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { STANDARD_ACCOUNTS } from './chart-of-accounts'
 import { postTransaction } from './post'
 
@@ -289,5 +289,76 @@ export async function issueCreditNoteTransaction(
   }
   else {
     return await executeCreditNote(client)
+  }
+}
+
+export async function recordRefundTransaction(
+  tenantId: string,
+  invoiceId: string,
+  amount: Money,
+  reason: string,
+  effectiveAt?: Date,
+  clock: Clock = new SystemClock(),
+  client: any = db,
+): Promise<string> {
+  const executeRefund = async (tx: any) => {
+    const [inv] = await tx
+      .select()
+      .from(invoices)
+      .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+      .for('update')
+
+    if (!inv) {
+      throw new Error(`Invoice ${invoiceId} not found`)
+    }
+
+    if (inv.status !== 'paid') {
+      throw new Error(`Cannot refund invoice ${invoiceId} with status ${inv.status}`)
+    }
+
+    if (amount <= 0n) {
+      throw new Error('Refund amount must be positive')
+    }
+
+    const [refundTotal] = await tx
+      .select({
+        total: sql<string>`coalesce(sum(${paymentRefunds.amount}), 0)`,
+      })
+      .from(paymentRefunds)
+      .where(and(
+        eq(paymentRefunds.tenantId, tenantId),
+        eq(paymentRefunds.invoiceId, invoiceId),
+      ))
+
+    const refundedAmount = BigInt(refundTotal?.total ?? '0')
+    const remainingRefundableAmount = inv.amountPaid - refundedAmount
+
+    if (amount > remainingRefundableAmount) {
+      throw new Error('Refund amount cannot exceed remaining refundable amount')
+    }
+
+    const revId = await getAccountByNameOrCode(tenantId, STANDARD_ACCOUNTS.REVENUE.code, tx)
+    const cashId = await getAccountByNameOrCode(tenantId, STANDARD_ACCOUNTS.CASH.code, tx)
+
+    const txId = await postTransaction(
+      tenantId,
+      `Refund for invoice ${invoiceId}: ${reason}`,
+      [
+        { accountId: revId, direction: 'debit', amount },
+        { accountId: cashId, direction: 'credit', amount },
+      ],
+      effectiveAt,
+      clock,
+      tx,
+    )
+
+    return txId
+  }
+
+  if (client === db) {
+    return await db.transaction(async (tx: any) => await executeRefund(tx))
+  }
+  else {
+    return await executeRefund(client)
   }
 }

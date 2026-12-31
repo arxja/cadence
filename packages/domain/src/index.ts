@@ -1,6 +1,7 @@
 export * from './clock'
 export * from './invoice'
 export * from './money'
+export * from './payment-events'
 export * from './period'
 export * from './proration'
 export * from './subscription'

@@ -1,0 +1,207 @@
+import type { Clock, Money } from '@cadence/domain'
+import type { ProviderSim } from '@cadence/provider-sim'
+import { createHash } from 'node:crypto'
+import { db, withTenant } from '@cadence/db'
+import { invoices, payments } from '@cadence/db/src/schema'
+import { payInvoiceTransaction } from '@cadence/ledger'
+import { and, eq, inArray } from 'drizzle-orm'
+import { prepareJson } from '../lib/money-codec'
+import { executeIdempotent } from '../middleware/idempotency'
+
+function providerKeyForAttempt(tenantId: string, invoiceId: string, attempt: number): string {
+  const digest = createHash('sha256')
+    .update(`${tenantId}:${invoiceId}:${attempt}`)
+    .digest('hex')
+  return `cadence:${digest}`
+}
+
+export async function chargeInvoice(params: {
+  tenantId: string
+  invoiceId: string
+  idempotencyKey: string
+  amount: Money
+  currency: string
+  clock: Clock
+  provider: ProviderSim
+  client?: any
+}): Promise<{ status: number, body: any }> {
+  const { tenantId, invoiceId, idempotencyKey, amount, currency, clock, provider, client = db } = params
+
+  const executeAction = async (tx: any) => {
+    return await executeIdempotent({
+      tenantId,
+      idempotencyKey,
+      requestPayload: {
+        invoiceId,
+        amount: amount.toString(),
+        currency,
+      },
+      clock,
+      tx,
+      execute: async (): Promise<{ status: number, body: any }> => {
+        const [inv] = await tx
+          .select()
+          .from(invoices)
+          .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+          .for('update')
+
+        if (!inv) {
+          return {
+            status: 404,
+            body: { error: 'invoice_not_found' },
+          }
+        }
+
+        if (inv.status !== 'open') {
+          return {
+            status: 400,
+            body: { error: 'invalid_invoice_status', status: inv.status },
+          }
+        }
+
+        const [existingActivePayment] = await tx
+          .select()
+          .from(payments)
+          .where(and(
+            eq(payments.tenantId, tenantId),
+            eq(payments.invoiceId, invoiceId),
+            inArray(payments.status, ['pending', 'unknown', 'succeeded']),
+          ))
+
+        if (existingActivePayment) {
+          if (existingActivePayment.status === 'succeeded') {
+            return {
+              status: 200,
+              body: {
+                paymentId: existingActivePayment.id,
+                status: 'succeeded',
+                chargeId: existingActivePayment.providerChargeId,
+                amount: existingActivePayment.amount.toString(),
+                currency: existingActivePayment.currency,
+              },
+            }
+          }
+
+          const providerPayload = existingActivePayment.providerPayload as any
+          return {
+            status: 202,
+            body: {
+              paymentId: existingActivePayment.id,
+              status: 'unknown',
+              clientRef: providerPayload?.clientRef ?? existingActivePayment.idempotencyKey,
+              reason: providerPayload?.reason ?? 'provider_timeout',
+            },
+          }
+        }
+
+        const outstandingAmount = BigInt(inv.amountDue) - BigInt(inv.amountPaid)
+        if (amount !== outstandingAmount) {
+          return {
+            status: 400,
+            body: {
+              error: 'amount_mismatch',
+              expectedAmount: outstandingAmount.toString(),
+            },
+          }
+        }
+
+        if (currency !== inv.currency) {
+          return {
+            status: 400,
+            body: { error: 'currency_mismatch', expectedCurrency: inv.currency },
+          }
+        }
+
+        const priorPayments = await tx
+          .select({ id: payments.id })
+          .from(payments)
+          .where(and(eq(payments.tenantId, tenantId), eq(payments.invoiceId, invoiceId)))
+        const providerIdempotencyKey = providerKeyForAttempt(tenantId, invoiceId, priorPayments.length)
+
+        const chargeRes = await provider.charge({
+          tenantId,
+          invoiceId,
+          amount,
+          currency: inv.currency,
+          idempotencyKey: providerIdempotencyKey,
+        })
+
+        if (chargeRes.status === 'success') {
+          const [payRecord] = await tx.insert(payments).values({
+            tenantId,
+            invoiceId,
+            idempotencyKey: providerIdempotencyKey,
+            providerChargeId: chargeRes.chargeId,
+            amount,
+            currency,
+            status: 'succeeded',
+            providerPayload: prepareJson(chargeRes),
+          }).returning({ id: payments.id })
+
+          await payInvoiceTransaction(tenantId, invoiceId, amount, undefined, clock, tx)
+
+          return {
+            status: 200,
+            body: {
+              paymentId: payRecord?.id,
+              status: 'succeeded',
+              chargeId: chargeRes.chargeId,
+              amount: amount.toString(),
+              currency,
+            },
+          }
+        }
+        else if (chargeRes.status === 'failed') {
+          const [payRecord] = await tx.insert(payments).values({
+            tenantId,
+            invoiceId,
+            idempotencyKey: providerIdempotencyKey,
+            providerChargeId: chargeRes.chargeId,
+            amount,
+            currency,
+            status: 'failed',
+            providerPayload: prepareJson(chargeRes),
+          }).returning({ id: payments.id })
+
+          return {
+            status: 402,
+            body: {
+              paymentId: payRecord?.id,
+              status: 'failed',
+              declineCode: chargeRes.declineCode ?? 'card_declined',
+            },
+          }
+        }
+        else {
+          const [payRecord] = await tx.insert(payments).values({
+            tenantId,
+            invoiceId,
+            idempotencyKey: providerIdempotencyKey,
+            providerChargeId: undefined,
+            amount,
+            currency,
+            status: 'unknown',
+            providerPayload: prepareJson(chargeRes),
+          }).returning({ id: payments.id })
+
+          return {
+            status: 202,
+            body: {
+              paymentId: payRecord?.id,
+              status: 'unknown',
+              clientRef: providerIdempotencyKey,
+              reason: chargeRes.reason ?? 'provider_timeout',
+            },
+          }
+        }
+      },
+    })
+  }
+
+  if (client === db) {
+    return await withTenant(tenantId, async (tx: any) => await executeAction(tx))
+  }
+  else {
+    return await executeAction(client)
+  }
+}

@@ -5,7 +5,7 @@ import { and, eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import { getAccountBalance } from '../src/balance'
 import { STANDARD_ACCOUNTS } from '../src/chart-of-accounts'
-import { finalizeInvoiceTransaction, issueCreditNoteTransaction, payInvoiceTransaction } from '../src/invoice'
+import { finalizeInvoiceTransaction, issueCreditNoteTransaction, payInvoiceTransaction, recordRefundTransaction } from '../src/invoice'
 
 describe('m4 invoicing & ledger integration tests', () => {
   const tenantId = randomUUID()
@@ -156,5 +156,43 @@ describe('m4 invoicing & ledger integration tests', () => {
 
     const creditLiability = await getAccountBalance(tId, creditId)
     expect(creditLiability).toBe(-2000n)
+  }, 15000)
+
+  it('records refund transaction (debit Revenue, credit Cash)', async () => {
+    const tId = randomUUID()
+    await setupTenantAndAccounts(tId)
+
+    const [customer] = await withTenant(tId, async (tx: any) => {
+      return await tx.insert(customers).values({
+        tenantId: tId,
+        email: 'refund@invoice.com',
+        name: 'Refund Customer',
+      }).returning({ id: customers.id })
+    })
+
+    const [inv] = await withTenant(tId, async (tx: any) => {
+      return await tx.insert(invoices).values({
+        tenantId: tId,
+        customerId: customer.id,
+        currency: 'usd',
+        amountDue: 10000n,
+        status: 'draft',
+      }).returning({ id: invoices.id })
+    })
+
+    await withTenant(tId, async (tx: any) => {
+      await finalizeInvoiceTransaction(tId, inv.id, undefined, undefined, tx)
+      await payInvoiceTransaction(tId, inv.id, 10000n, undefined, undefined, tx)
+    })
+
+    const cashId = await getAccountId(tId, STANDARD_ACCOUNTS.CASH.code)
+    const revId = await getAccountId(tId, STANDARD_ACCOUNTS.REVENUE.code)
+
+    await withTenant(tId, async (tx: any) => {
+      await recordRefundTransaction(tId, inv.id, 3000n, 'Partial refund', undefined, undefined, tx)
+    })
+
+    expect(await getAccountBalance(tId, cashId)).toBe(7000n)
+    expect(await getAccountBalance(tId, revId)).toBe(-7000n)
   }, 15000)
 })
