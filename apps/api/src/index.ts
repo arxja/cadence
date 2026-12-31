@@ -1,5 +1,7 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Buffer } from 'node:buffer'
+import { createServer } from 'node:http'
 import process from 'node:process'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { SystemClock } from '@cadence/domain'
 import { ProviderSim } from '@cadence/provider-sim'
 import { createApp } from './app'
@@ -20,8 +22,11 @@ export const app = createApp({ clock, provider, webhookSecret })
 function copyHeaders(source: IncomingMessage): Headers {
   const headers = new Headers()
   for (const [name, value] of Object.entries(source.headers)) {
-    if (value !== undefined)
-      headers.set(name, Array.isArray(value) ? value.join(', ') : value)
+    if (value !== undefined) {
+      headers.set(name, Array.isArray(value)
+        ? value.join(', ')
+        : value)
+    }
   }
   return headers
 }
@@ -31,8 +36,11 @@ async function readBody(request: IncomingMessage): Promise<Uint8Array | undefine
     return undefined
 
   const chunks: Buffer[] = []
-  for await (const chunk of request)
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  for await (const chunk of request) {
+    chunks.push(Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk))
+  }
   return Buffer.concat(chunks)
 }
 
@@ -47,7 +55,9 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     const webRequest = new Request(url, {
       method: request.method ?? 'GET',
       headers: copyHeaders(request),
-      body: body ? new Uint8Array(body).buffer : null,
+      body: body
+        ? new Uint8Array(body).buffer
+        : null,
     })
 
     const webResponse = await app.fetch(webRequest)
@@ -67,5 +77,5 @@ const server = createServer((request, response) => {
 })
 
 server.listen(port, () => {
-  console.log(`Cadence API listening on http://localhost:${port}`)
+  process.stdout.write(`Cadence API listening on http://localhost:${port}\n`)
 })
