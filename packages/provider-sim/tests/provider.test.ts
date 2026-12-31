@@ -55,6 +55,40 @@ describe('providerSim', () => {
     expect(verifyWebhookSignature(deliveries[0]!.rawBody, deliveries[0]!.signature, 'wrong_sec')).toBe(false)
   })
 
+  it('isolates charge replay by tenant and idempotency key', async () => {
+    const clock = new MutableClock(baseTime)
+    const provider = new ProviderSim({ clock, webhookSecret: secret, defaultOutcome: 'success' })
+
+    const tenantOne = await provider.charge({
+      tenantId: 'tenant_1',
+      invoiceId: 'inv_1',
+      amount: 1000n,
+      currency: 'USD',
+      idempotencyKey: 'shared_key',
+    })
+    const tenantTwo = await provider.charge({
+      tenantId: 'tenant_2',
+      invoiceId: 'inv_2',
+      amount: 2000n,
+      currency: 'USD',
+      idempotencyKey: 'shared_key',
+    })
+
+    expect(tenantOne.status).toEqual('success')
+    expect(tenantTwo.status).toEqual('success')
+    expect(tenantOne.chargeId).not.toEqual(tenantTwo.chargeId)
+    expect(provider.getChargeCallCount()).toEqual(2)
+
+    const replayOne = await provider.charge({
+      tenantId: 'tenant_1',
+      invoiceId: 'inv_1',
+      amount: 1000n,
+      currency: 'USD',
+      idempotencyKey: 'shared_key',
+    })
+    expect(replayOne.chargeId).toEqual(tenantOne.chargeId)
+  })
+
   it('handles decline outcome and emits charge.failed', async () => {
     const clock = new MutableClock(baseTime)
     const provider = new ProviderSim({ clock, webhookSecret: secret, defaultOutcome: 'decline' })
@@ -109,7 +143,7 @@ describe('providerSim', () => {
       idempotencyKey: 'idem_delayed_2',
     })
     expect(delayedDecline.status).toEqual('unknown')
-    await provider.resolveDelayed('idem_delayed_2', 'decline')
+    await provider.resolveDelayed('tenant_1', 'idem_delayed_2', 'decline')
     const afterDecline = await provider.listEvents({ tenantId: 'tenant_1' })
     expect(afterDecline[afterDecline.length - 1]?.eventType).toEqual('charge.failed')
   })

@@ -10,6 +10,11 @@ export interface ProviderSimOptions {
   deliveryMode?: DeliveryMode
 }
 
+const replayKey = (tenantId: string, idempotencyKey: string): string =>
+  JSON.stringify([tenantId, idempotencyKey])
+
+const chargeLookupKey = (chargeId: string): string => `charge:${chargeId}`
+
 interface StoredCharge {
   tenantId: string
   invoiceId: string
@@ -65,7 +70,7 @@ export class ProviderSim {
 
     this.chargeCallCount++
 
-    const existing = this.charges.get(params.idempotencyKey)
+    const existing = this.charges.get(replayKey(params.tenantId, params.idempotencyKey))
     if (existing) {
       if (existing.status === 'succeeded') {
         return {
@@ -150,8 +155,8 @@ export class ProviderSim {
       this.allEvents.push(event)
     }
 
-    this.charges.set(params.idempotencyKey, stored)
-    this.charges.set(chargeId, stored)
+    this.charges.set(replayKey(params.tenantId, params.idempotencyKey), stored)
+    this.charges.set(chargeLookupKey(chargeId), stored)
 
     if (stored.status === 'succeeded') {
       return {
@@ -169,8 +174,8 @@ export class ProviderSim {
     }
   }
 
-  async resolveDelayed(idempotencyKey: string, resolution: 'success' | 'decline'): Promise<void> {
-    const stored = this.charges.get(idempotencyKey)
+  async resolveDelayed(tenantId: string, idempotencyKey: string, resolution: 'success' | 'decline'): Promise<void> {
+    const stored = this.charges.get(replayKey(tenantId, idempotencyKey))
     if (!stored || stored.status !== 'unknown')
       return
 
@@ -204,8 +209,8 @@ export class ProviderSim {
     amount: bigint
     idempotencyKey: string
   }): Promise<RefundResult> {
-    const stored = this.charges.get(params.chargeId)
-    if (!stored || stored.status !== 'succeeded') {
+    const stored = this.charges.get(chargeLookupKey(params.chargeId))
+    if (!stored || stored.tenantId !== params.tenantId || stored.status !== 'succeeded') {
       throw new Error(`Charge ${params.chargeId} not found or not succeeded`)
     }
     if (params.amount <= 0n || params.amount > stored.amount) {
@@ -240,9 +245,9 @@ export class ProviderSim {
 
   async listEvents(params?: { tenantId?: string, since?: Date }): Promise<ProviderEvent[]> {
     const nowMs = this.clock.nowInstant()
-    for (const [key, stored] of this.charges.entries()) {
+    for (const stored of new Set(this.charges.values())) {
       if (stored.status === 'unknown' && nowMs - stored.createdAtMs > 500) {
-        await this.resolveDelayed(key, 'success')
+        await this.resolveDelayed(stored.tenantId, stored.idempotencyKey, 'success')
       }
     }
 
