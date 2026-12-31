@@ -1,8 +1,8 @@
 import type { Clock, Money } from '@cadence/domain'
 import { db } from '@cadence/db'
-import { creditNotes, invoices, ledgerAccounts } from '@cadence/db/src/schema'
+import { creditNotes, invoices, ledgerAccounts, paymentRefunds } from '@cadence/db/src/schema'
 import { SystemClock, transitionInvoice } from '@cadence/domain'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { STANDARD_ACCOUNTS } from './chart-of-accounts'
 import { postTransaction } from './post'
 
@@ -306,6 +306,7 @@ export async function recordRefundTransaction(
       .select()
       .from(invoices)
       .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+      .for('update')
 
     if (!inv) {
       throw new Error(`Invoice ${invoiceId} not found`)
@@ -319,8 +320,21 @@ export async function recordRefundTransaction(
       throw new Error('Refund amount must be positive')
     }
 
-    if (amount > inv.amountPaid) {
-      throw new Error('Refund amount cannot exceed amount paid')
+    const [refundTotal] = await tx
+      .select({
+        total: sql<string>`coalesce(sum(${paymentRefunds.amount}), 0)`,
+      })
+      .from(paymentRefunds)
+      .where(and(
+        eq(paymentRefunds.tenantId, tenantId),
+        eq(paymentRefunds.invoiceId, invoiceId),
+      ))
+
+    const refundedAmount = BigInt(refundTotal?.total ?? '0')
+    const remainingRefundableAmount = inv.amountPaid - refundedAmount
+
+    if (amount > remainingRefundableAmount) {
+      throw new Error('Refund amount cannot exceed remaining refundable amount')
     }
 
     const revId = await getAccountByNameOrCode(tenantId, STANDARD_ACCOUNTS.REVENUE.code, tx)

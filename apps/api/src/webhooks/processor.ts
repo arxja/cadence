@@ -173,15 +173,6 @@ async function applyRefundSettlements(params: {
     }
 
     const eventPayload = eventRow.payload as any
-    const [refundRecord] = await tx.insert(paymentRefunds).values({
-      tenantId,
-      paymentId: payment.id,
-      invoiceId,
-      providerRefundId: eventPayload?.data?.refundId ?? null,
-      sourceEventId: refundEventId,
-      amount: BigInt(eventRow.amount),
-      currency: eventRow.currency,
-    }).returning({ id: paymentRefunds.id })
 
     const ledgerTxId = await recordRefundTransaction(
       tenantId,
@@ -193,10 +184,20 @@ async function applyRefundSettlements(params: {
       tx,
     )
 
-    await tx
-      .update(paymentRefunds)
-      .set({ ledgerTransactionId: ledgerTxId })
-      .where(and(eq(paymentRefunds.id, refundRecord.id), eq(paymentRefunds.tenantId, tenantId)))
+    const [refundRecord] = await tx.insert(paymentRefunds).values({
+      tenantId,
+      paymentId: payment.id,
+      invoiceId,
+      providerRefundId: eventPayload?.data?.refundId ?? null,
+      sourceEventId: refundEventId,
+      amount: BigInt(eventRow.amount),
+      currency: eventRow.currency,
+      ledgerTransactionId: ledgerTxId,
+    }).returning({ id: paymentRefunds.id })
+
+    if (!refundRecord) {
+      throw new Error(`Failed to record refund ${refundEventId}`)
+    }
   }
 
   if (derived.status === 'refunded' && payment.status !== 'refunded') {
