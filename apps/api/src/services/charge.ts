@@ -98,7 +98,10 @@ export async function chargeInvoice(params: {
         if (amount !== outstandingAmount) {
           return {
             status: 400,
-            body: { error: 'amount_mismatch', expectedAmount: outstandingAmount.toString() },
+            body: {
+              error: 'amount_mismatch',
+              expectedAmount: outstandingAmount.toString(),
+            },
           }
         }
 
