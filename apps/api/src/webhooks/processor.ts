@@ -17,33 +17,66 @@ interface TenantProcessorDeps extends ProcessorDeps {
 async function findPaymentForEvent(
   tx: any,
   tenantId: string,
+  providerIdempotencyKey: string | undefined,
   providerChargeId: string | undefined,
   invoiceId: string,
 ) {
-  if (providerChargeId) {
-    const [byChargeId] = await tx
+  let byIdempotencyKey: any
+  if (providerIdempotencyKey) {
+    [byIdempotencyKey] = await tx
       .select()
       .from(payments)
-      .where(and(eq(payments.tenantId, tenantId), eq(payments.providerChargeId, providerChargeId)))
-    if (byChargeId) {
-      return byChargeId
-    }
+      .where(and(
+        eq(payments.tenantId, tenantId),
+        eq(payments.invoiceId, invoiceId),
+        eq(payments.idempotencyKey, providerIdempotencyKey),
+      ))
   }
 
-  const [byInvoice] = await tx
-    .select()
-    .from(payments)
-    .where(and(eq(payments.tenantId, tenantId), eq(payments.invoiceId, invoiceId)))
-  return byInvoice ?? null
+  let byChargeId: any
+  if (providerChargeId) {
+    [byChargeId] = await tx
+      .select()
+      .from(payments)
+      .where(and(
+        eq(payments.tenantId, tenantId),
+        eq(payments.invoiceId, invoiceId),
+        eq(payments.providerChargeId, providerChargeId),
+      ))
+  }
+
+  if (byIdempotencyKey && byChargeId && byIdempotencyKey.id !== byChargeId.id) {
+    return null
+  }
+
+  if (providerIdempotencyKey) {
+    return byIdempotencyKey ?? null
+  }
+
+  return byChargeId ?? null
 }
 
-async function loadInvoiceEvents(tx: any, tenantId: string, invoiceId: string): Promise<PaymentEvent[]> {
+function eventBelongsToPayment(eventRow: any, payment: any, providerChargeId?: string): boolean {
+  const eventIdempotencyKey = eventRow.payload?.data?.idempotencyKey
+  return eventRow.paymentId === payment.id
+    || (!!providerChargeId && eventRow.providerChargeId === providerChargeId)
+    || (!!payment.providerChargeId && eventRow.providerChargeId === payment.providerChargeId)
+    || eventIdempotencyKey === payment.idempotencyKey
+}
+
+async function loadInvoiceEvents(
+  tx: any,
+  tenantId: string,
+  invoiceId: string,
+  payment: any,
+  providerChargeId?: string,
+): Promise<PaymentEvent[]> {
   const rows = await tx
     .select()
     .from(paymentEvents)
     .where(and(eq(paymentEvents.tenantId, tenantId), eq(paymentEvents.invoiceId, invoiceId)))
 
-  return rows.map((row: any) => ({
+  return rows.filter((row: any) => eventBelongsToPayment(row, payment, providerChargeId)).map((row: any) => ({
     eventId: row.eventId,
     eventType: row.eventType,
     paymentId: row.paymentId ?? undefined,
@@ -62,11 +95,12 @@ async function applyChargeSettlement(params: {
   tenantId: string
   invoiceId: string
   providerChargeId: string | undefined
+  invoice: any
   payment: any
   derived: DerivedPaymentState
   clock: Clock
-}) {
-  const { tx, tenantId, invoiceId, providerChargeId, payment, derived, clock } = params
+}): Promise<boolean> {
+  const { tx, tenantId, invoiceId, providerChargeId, invoice, payment, derived, clock } = params
 
   if (derived.status === 'failed' && (payment.status === 'pending' || payment.status === 'unknown')) {
     await tx
@@ -76,12 +110,16 @@ async function applyChargeSettlement(params: {
         updatedAt: clock.now(),
       })
       .where(and(eq(payments.id, payment.id), eq(payments.tenantId, tenantId)))
-    return
+    return true
   }
 
   const chargeSucceeded = derived.status === 'succeeded' || derived.status === 'refunded'
   if (!chargeSucceeded || payment.status === 'succeeded' || payment.status === 'refunded') {
-    return
+    return true
+  }
+
+  if (!invoice || invoice.status !== 'open') {
+    return false
   }
 
   await tx
@@ -93,17 +131,11 @@ async function applyChargeSettlement(params: {
     })
     .where(and(eq(payments.id, payment.id), eq(payments.tenantId, tenantId)))
 
-  const [invoice] = await tx
-    .select()
-    .from(invoices)
-    .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
-
-  if (invoice && invoice.status === 'open') {
-    const paidAmount = derived.chargedAmount > 0n
-      ? derived.chargedAmount
-      : payment.amount
-    await payInvoiceTransaction(tenantId, invoiceId, paidAmount, undefined, clock, tx)
-  }
+  const paidAmount = derived.chargedAmount > 0n
+    ? derived.chargedAmount
+    : payment.amount
+  await payInvoiceTransaction(tenantId, invoiceId, paidAmount, undefined, clock, tx)
+  return true
 }
 
 async function applyRefundSettlements(params: {
@@ -111,10 +143,11 @@ async function applyRefundSettlements(params: {
   tenantId: string
   invoiceId: string
   payment: any
+  providerChargeId: string | undefined
   derived: DerivedPaymentState
   clock: Clock
 }) {
-  const { tx, tenantId, invoiceId, payment, derived, clock } = params
+  const { tx, tenantId, invoiceId, payment, providerChargeId, derived, clock } = params
 
   for (const refundEventId of derived.appliedRefundEventIds) {
     const [eventRow] = await tx
@@ -122,7 +155,11 @@ async function applyRefundSettlements(params: {
       .from(paymentEvents)
       .where(and(eq(paymentEvents.tenantId, tenantId), eq(paymentEvents.eventId, refundEventId)))
 
-    if (!eventRow) {
+    if (
+      !eventRow
+      || eventRow.invoiceId !== invoiceId
+      || !eventBelongsToPayment(eventRow, payment, providerChargeId)
+    ) {
       continue
     }
 
@@ -201,6 +238,9 @@ export async function settleInboxItem(
   const amount = BigInt(payload.amount ?? payload.data?.amount ?? 0)
   const currency = payload.currency ?? payload.data?.currency ?? 'USD'
   const providerChargeId = payload.providerChargeId ?? payload.data?.chargeId
+  const providerIdempotencyKey = eventType === 'refund.succeeded'
+    ? undefined
+    : payload.idempotencyKey ?? payload.data?.idempotencyKey
   const occurredAt = payload.occurredAt
     ? parseIsoDate(payload.occurredAt)
     : (item.occurredAt ?? clock.now())
@@ -209,11 +249,40 @@ export async function settleInboxItem(
     throw new Error('Webhook payload missing invoiceId')
   }
 
-  const payment = await findPaymentForEvent(tx, tenantId, providerChargeId, invoiceId)
+  const [invoice] = await tx
+    .select()
+    .from(invoices)
+    .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+    .for('update')
+
+  if (!invoice) {
+    return false
+  }
+
+  const [currentItem] = await tx
+    .select({ status: webhookInbox.status })
+    .from(webhookInbox)
+    .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
+
+  if (!currentItem || currentItem.status === 'processed') {
+    return false
+  }
+
+  const payment = await findPaymentForEvent(
+    tx,
+    tenantId,
+    providerIdempotencyKey,
+    providerChargeId,
+    invoiceId,
+  )
+
+  if (!payment) {
+    return false
+  }
 
   await tx.insert(paymentEvents).values({
     tenantId,
-    paymentId: payment?.id ?? null,
+    paymentId: payment.id,
     invoiceId,
     eventId,
     eventType,
@@ -224,29 +293,33 @@ export async function settleInboxItem(
     payload,
   }).onConflictDoNothing()
 
-  const domainEvents = await loadInvoiceEvents(tx, tenantId, invoiceId)
+  const domainEvents = await loadInvoiceEvents(tx, tenantId, invoiceId, payment, providerChargeId)
   const derived = derivePaymentState(domainEvents)
 
-  if (payment) {
-    await applyChargeSettlement({
-      tx,
-      tenantId,
-      invoiceId,
-      providerChargeId,
-      payment,
-      derived,
-      clock,
-    })
+  const chargeSettled = await applyChargeSettlement({
+    tx,
+    tenantId,
+    invoiceId,
+    providerChargeId,
+    invoice,
+    payment,
+    derived,
+    clock,
+  })
 
-    await applyRefundSettlements({
-      tx,
-      tenantId,
-      invoiceId,
-      payment,
-      derived,
-      clock,
-    })
+  if (!chargeSettled) {
+    return false
   }
+
+  await applyRefundSettlements({
+    tx,
+    tenantId,
+    invoiceId,
+    payment,
+    providerChargeId,
+    derived,
+    clock,
+  })
 
   await tx
     .update(webhookInbox)

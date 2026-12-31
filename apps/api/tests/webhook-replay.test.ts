@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { db, withTenant } from '@cadence/db'
-import { customers, invoices, ledgerAccounts, paymentEvents, paymentRefunds, payments, tenants } from '@cadence/db/src/schema'
-import { finalizeInvoiceTransaction, getAccountBalance, STANDARD_ACCOUNTS } from '@cadence/ledger'
+import { customers, invoices, ledgerAccounts, ledgerEntries, paymentEvents, paymentRefunds, payments, tenants, webhookInbox } from '@cadence/db/src/schema'
+import { finalizeInvoiceTransaction, getAccountBalance, payInvoiceTransaction, STANDARD_ACCOUNTS } from '@cadence/ledger'
 import { ProviderSim } from '@cadence/provider-sim'
 import { TestClock } from '@cadence/testkit'
 import { and, eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import { createApp } from '../src/app'
-import { drainPendingWebhooks } from '../src/webhooks/processor'
+import { drainPendingWebhooks, settleInboxItem } from '../src/webhooks/processor'
 
 describe('invariant I5 & Webhook Replay / Shuffling Integration', () => {
   async function setupTenantAndInvoice(tId: string) {
@@ -213,4 +213,254 @@ describe('invariant I5 & Webhook Replay / Shuffling Integration', () => {
       revenue: -5000n,
     })
   }, 30000)
+
+  it('matches a failed attempt by provider idempotency key without inheriting another payment refund', async () => {
+    const tId = randomUUID()
+    const invoiceId = await setupTenantAndInvoice(tId)
+    const clock = new TestClock(new Date('2026-06-01T00:00:00Z'))
+
+    const [paymentB, paymentA] = await withTenant(tId, async (tx: any) => {
+      return await tx.insert(payments).values([
+        {
+          tenantId: tId,
+          invoiceId,
+          idempotencyKey: 'provider-key-b',
+          providerChargeId: 'ch_attempt_b',
+          amount: 5000n,
+          currency: 'USD',
+          status: 'refunded',
+        },
+        {
+          tenantId: tId,
+          invoiceId,
+          idempotencyKey: 'provider-key-a',
+          providerChargeId: null,
+          amount: 5000n,
+          currency: 'USD',
+          status: 'pending',
+        },
+      ]).returning()
+    })
+
+    await withTenant(tId, async (tx: any) => {
+      await tx.insert(paymentEvents).values([
+        {
+          tenantId: tId,
+          paymentId: paymentB.id,
+          invoiceId,
+          eventId: 'evt_charge_b',
+          eventType: 'charge.succeeded',
+          providerChargeId: 'ch_attempt_b',
+          amount: 5000n,
+          currency: 'USD',
+          occurredAt: clock.now(),
+          payload: {
+            data: { idempotencyKey: 'provider-key-b' },
+          },
+        },
+        {
+          tenantId: tId,
+          paymentId: paymentB.id,
+          invoiceId,
+          eventId: 'evt_refund_b',
+          eventType: 'refund.succeeded',
+          providerChargeId: 'ch_attempt_b',
+          amount: 5000n,
+          currency: 'USD',
+          occurredAt: clock.now(),
+          payload: {
+            data: { idempotencyKey: 'provider-key-b' },
+          },
+        },
+      ])
+      await tx.insert(webhookInbox).values({
+        tenantId: tId,
+        eventId: 'evt_failure_a',
+        eventType: 'charge.failed',
+        payload: {
+          eventId: 'evt_failure_a',
+          eventType: 'charge.failed',
+          invoiceId,
+          providerChargeId: 'ch_attempt_a',
+          amount: '5000',
+          currency: 'USD',
+          occurredAt: clock.now().toISOString(),
+          data: { idempotencyKey: 'provider-key-a' },
+        },
+        rawBody: '{}',
+        occurredAt: clock.now(),
+        status: 'pending',
+      })
+    })
+
+    const [inboxItem] = await withTenant(tId, async (tx: any) => {
+      return await tx.select().from(webhookInbox)
+    })
+    expect(await withTenant(tId, async tx => settleInboxItem(tx, tId, inboxItem.id, { clock }))).toBe(true)
+
+    const paymentRows = await withTenant(tId, async (tx: any) => tx.select().from(payments))
+    expect(paymentRows.find((payment: any) => payment.id === paymentA.id)?.status).toBe('failed')
+    expect(paymentRows.find((payment: any) => payment.id === paymentB.id)?.status).toBe('refunded')
+
+    const [failureEvent] = await withTenant(tId, async (tx: any) => tx
+      .select()
+      .from(paymentEvents)
+      .where(eq(paymentEvents.eventId, 'evt_failure_a')))
+    expect(failureEvent.paymentId).toBe(paymentA.id)
+  })
+
+  it('leaves unmatched events retryable and does not settle a capture against a closed invoice', async () => {
+    const tId = randomUUID()
+    const invoiceId = await setupTenantAndInvoice(tId)
+    const clock = new TestClock(new Date('2026-06-01T00:00:00Z'))
+
+    await withTenant(tId, async (tx: any) => {
+      await tx.insert(webhookInbox).values({
+        tenantId: tId,
+        eventId: 'evt_unmatched',
+        eventType: 'charge.succeeded',
+        payload: {
+          eventId: 'evt_unmatched',
+          eventType: 'charge.succeeded',
+          invoiceId,
+          providerChargeId: 'ch_later',
+          amount: '5000',
+          currency: 'USD',
+          data: { idempotencyKey: 'provider-key-later' },
+        },
+        rawBody: '{}',
+        occurredAt: clock.now(),
+        status: 'pending',
+      })
+    })
+
+    const [unmatched] = await withTenant(tId, async (tx: any) => tx.select().from(webhookInbox))
+    expect(await withTenant(tId, async tx => settleInboxItem(tx, tId, unmatched.id, { clock }))).toBe(false)
+    const [stillPending] = await withTenant(tId, async (tx: any) => tx
+      .select()
+      .from(webhookInbox)
+      .where(eq(webhookInbox.id, unmatched.id)))
+    expect(stillPending.status).toBe('pending')
+    expect(await withTenant(tId, async (tx: any) => tx.select().from(paymentEvents))).toHaveLength(0)
+
+    await withTenant(tId, async (tx: any) => {
+      await payInvoiceTransaction(tId, invoiceId, 5000n, undefined, clock, tx)
+      await tx.insert(payments).values({
+        tenantId: tId,
+        invoiceId,
+        idempotencyKey: 'provider-key-late-capture',
+        providerChargeId: 'ch_late_capture',
+        amount: 5000n,
+        currency: 'USD',
+        status: 'pending',
+      })
+      await tx.insert(webhookInbox).values({
+        tenantId: tId,
+        eventId: 'evt_late_capture',
+        eventType: 'charge.succeeded',
+        payload: {
+          eventId: 'evt_late_capture',
+          eventType: 'charge.succeeded',
+          invoiceId,
+          providerChargeId: 'ch_late_capture',
+          amount: '5000',
+          currency: 'USD',
+          data: { idempotencyKey: 'provider-key-late-capture' },
+        },
+        rawBody: '{}',
+        occurredAt: clock.now(),
+        status: 'pending',
+      })
+    })
+
+    const [lateCapture] = await withTenant(tId, async (tx: any) => tx
+      .select()
+      .from(webhookInbox)
+      .where(eq(webhookInbox.eventId, 'evt_late_capture')))
+    expect(await withTenant(tId, async tx => settleInboxItem(tx, tId, lateCapture.id, { clock }))).toBe(false)
+    const [unsettledPayment] = await withTenant(tId, async (tx: any) => tx
+      .select()
+      .from(payments)
+      .where(eq(payments.idempotencyKey, 'provider-key-late-capture')))
+    const [unresolvedItem] = await withTenant(tId, async (tx: any) => tx
+      .select()
+      .from(webhookInbox)
+      .where(eq(webhookInbox.id, lateCapture.id)))
+    expect(unsettledPayment.status).toBe('pending')
+    expect(unresolvedItem.status).toBe('pending')
+  })
+
+  it('serializes concurrent refund settlement and posts one refund ledger transaction', async () => {
+    const tId = randomUUID()
+    const invoiceId = await setupTenantAndInvoice(tId)
+    const clock = new TestClock(new Date('2026-06-01T00:00:00Z'))
+    const [payment] = await withTenant(tId, async (tx: any) => {
+      await payInvoiceTransaction(tId, invoiceId, 5000n, undefined, clock, tx)
+      return await tx.insert(payments).values({
+        tenantId: tId,
+        invoiceId,
+        idempotencyKey: 'provider-key-concurrent',
+        providerChargeId: 'ch_concurrent',
+        amount: 5000n,
+        currency: 'USD',
+        status: 'succeeded',
+      }).returning()
+    })
+
+    const [refundInbox] = await withTenant(tId, async (tx: any) => {
+      await tx.insert(paymentEvents).values({
+        tenantId: tId,
+        paymentId: payment.id,
+        invoiceId,
+        eventId: 'evt_charge_concurrent',
+        eventType: 'charge.succeeded',
+        providerChargeId: 'ch_concurrent',
+        amount: 5000n,
+        currency: 'USD',
+        occurredAt: clock.now(),
+        payload: {
+          data: { idempotencyKey: 'provider-key-concurrent' },
+        },
+      })
+      return await tx.insert(webhookInbox).values({
+        tenantId: tId,
+        eventId: 'evt_refund_concurrent',
+        eventType: 'refund.succeeded',
+        payload: {
+          eventId: 'evt_refund_concurrent',
+          eventType: 'refund.succeeded',
+          invoiceId,
+          providerChargeId: 'ch_concurrent',
+          amount: '5000',
+          currency: 'USD',
+          occurredAt: clock.now().toISOString(),
+          data: { idempotencyKey: 'provider-key-concurrent', refundId: 'rf_concurrent' },
+        },
+        rawBody: '{}',
+        occurredAt: clock.now(),
+        status: 'pending',
+      }).returning()
+    })
+
+    const results = await Promise.all([
+      withTenant(tId, async tx => settleInboxItem(tx, tId, refundInbox.id, { clock })),
+      withTenant(tId, async tx => settleInboxItem(tx, tId, refundInbox.id, { clock })),
+    ])
+    expect(results.filter(Boolean)).toHaveLength(1)
+
+    const [settledPayment] = await withTenant(tId, async (tx: any) => tx
+      .select()
+      .from(payments)
+      .where(eq(payments.id, payment.id)))
+    expect(settledPayment.status).toBe('refunded')
+
+    const [refundRecord] = await withTenant(tId, async (tx: any) => tx.select().from(paymentRefunds))
+    expect(refundRecord.paymentId).toBe(payment.id)
+    expect(refundRecord.ledgerTransactionId).toBeTruthy()
+    const refundEntries = await withTenant(tId, async (tx: any) => tx
+      .select()
+      .from(ledgerEntries)
+      .where(eq(ledgerEntries.transactionId, refundRecord.ledgerTransactionId)))
+    expect(refundEntries).toHaveLength(2)
+  })
 })
