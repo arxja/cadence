@@ -1,15 +1,31 @@
+import path from 'node:path'
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
+import { drizzle } from 'drizzle-orm/postgres-js'
 import { migrate } from 'drizzle-orm/postgres-js/migrator'
-import { db, sqlClient } from './client'
+import postgres from 'postgres'
 
-async function main() {
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+
+export async function runMigrations(): Promise<void> {
   console.warn('Running migrations...')
-  await migrate(db, { migrationsFolder: './migrations' })
+  const connectionString = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:5432/cadence'
+  const sqlClient = postgres(connectionString, { max: 1 })
+  const migrationDb = drizzle(sqlClient)
+  try {
+    await migrate(migrationDb, {
+      migrationsFolder: path.resolve(__dirname, '../migrations'),
+    })
+  }
+  finally {
+    await sqlClient.end()
+  }
   console.warn('Migrations completed.')
-  await sqlClient.end()
 }
 
-main().catch((err) => {
-  console.error('Migration failed:', err)
-  process.exit(1)
-})
+if (import.meta.main) {
+  runMigrations().catch((error) => {
+    console.error('Migration failed:', error)
+    process.exitCode = 1
+  })
+}

@@ -463,4 +463,72 @@ describe('invariant I5 & Webhook Replay / Shuffling Integration', () => {
       .where(eq(ledgerEntries.transactionId, refundRecord.ledgerTransactionId)))
     expect(refundEntries).toHaveLength(2)
   })
+
+  it('rejects charge webhook amounts and currencies that conflict with the payment', async () => {
+    const tId = randomUUID()
+    const invoiceId = await setupTenantAndInvoice(tId)
+    const clock = new TestClock(new Date('2026-06-01T00:00:00Z'))
+
+    const [payment] = await withTenant(tId, async (tx: any) =>
+      tx.insert(payments).values({
+        tenantId: tId,
+        invoiceId,
+        idempotencyKey: 'provider-key-mismatch',
+        providerChargeId: 'ch_mismatch',
+        amount: 5000n,
+        currency: 'USD',
+        status: 'pending',
+      }).returning())
+
+    await withTenant(tId, async (tx: any) => {
+      await tx.insert(webhookInbox).values([
+        {
+          tenantId: tId,
+          eventId: 'evt_amount_mismatch',
+          eventType: 'charge.succeeded',
+          payload: {
+            eventId: 'evt_amount_mismatch',
+            eventType: 'charge.succeeded',
+            invoiceId,
+            providerChargeId: 'ch_mismatch',
+            amount: '6000',
+            currency: 'USD',
+            data: { idempotencyKey: 'provider-key-mismatch' },
+          },
+          rawBody: '{}',
+          occurredAt: clock.now(),
+          status: 'pending',
+        },
+        {
+          tenantId: tId,
+          eventId: 'evt_currency_mismatch',
+          eventType: 'charge.succeeded',
+          payload: {
+            eventId: 'evt_currency_mismatch',
+            eventType: 'charge.succeeded',
+            invoiceId,
+            providerChargeId: 'ch_mismatch',
+            amount: '5000',
+            currency: 'EUR',
+            data: { idempotencyKey: 'provider-key-mismatch' },
+          },
+          rawBody: '{}',
+          occurredAt: clock.now(),
+          status: 'pending',
+        },
+      ])
+    })
+
+    const inboxRows = await withTenant(tId, async tx =>
+      tx.select().from(webhookInbox).where(eq(webhookInbox.tenantId, tId)))
+
+    for (const inbox of inboxRows) {
+      expect(await withTenant(tId, tx => settleInboxItem(tx, tId, inbox.id, { clock }))).toBe(false)
+    }
+
+    const [unchangedPayment] = await withTenant(tId, async tx =>
+      tx.select().from(payments).where(eq(payments.id, payment.id)))
+    expect(unchangedPayment.status).toBe('pending')
+    expect(await withTenant(tId, tx => tx.select().from(paymentEvents))).toHaveLength(0)
+  })
 })

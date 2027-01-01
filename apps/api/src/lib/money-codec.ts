@@ -24,8 +24,8 @@ export function jsonToMoney(value: unknown): Money {
     return value
   }
   if (typeof value === 'number') {
-    if (!Number.isInteger(value)) {
-      throw new InvalidMoneyError(`Money amount must be an integer, got float ${value}`)
+    if (!Number.isSafeInteger(value)) {
+      throw new InvalidMoneyError(`Money amount must be a safe integer, got ${value}`)
     }
     return BigInt(value)
   }

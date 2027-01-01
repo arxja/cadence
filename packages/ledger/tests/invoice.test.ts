@@ -5,7 +5,7 @@ import { and, eq } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import { getAccountBalance } from '../src/balance'
 import { STANDARD_ACCOUNTS } from '../src/chart-of-accounts'
-import { finalizeInvoiceTransaction, issueCreditNoteTransaction, payInvoiceTransaction, recordRefundTransaction } from '../src/invoice'
+import { finalizeInvoiceTransaction, issueCreditNoteTransaction, payInvoiceTransaction, recordRefundTransaction, voidInvoiceTransaction } from '../src/invoice'
 
 describe('m4 invoicing & ledger integration tests', () => {
   const tenantId = randomUUID()
@@ -27,7 +27,8 @@ describe('m4 invoicing & ledger integration tests', () => {
   }
 
   async function getAccountId(tId: string, code: string): Promise<string> {
-    const [acc] = await db.select().from(ledgerAccounts).where(and(eq(ledgerAccounts.tenantId, tId), eq(ledgerAccounts.code, code)))
+    const [acc] = await withTenant(tId, async tx =>
+      tx.select().from(ledgerAccounts).where(and(eq(ledgerAccounts.tenantId, tId), eq(ledgerAccounts.code, code))))
     return acc.id
   }
 
@@ -73,6 +74,12 @@ describe('m4 invoicing & ledger integration tests', () => {
     await withTenant(tenantId, async (tx: any) => {
       await finalizeInvoiceTransaction(tenantId, inv.id, undefined, undefined, tx)
     })
+
+    await expect(
+      withTenant(tenantId, async (tx: any) => {
+        await payInvoiceTransaction(tenantId, inv.id, 6000n, undefined, undefined, tx)
+      }),
+    ).rejects.toThrow(/cannot exceed outstanding/)
 
     // Verify invoice is open
     const [updatedInv] = await withTenant(tenantId, async (tx: any) => {
@@ -124,10 +131,25 @@ describe('m4 invoicing & ledger integration tests', () => {
       }).returning({ id: invoices.id })
     })
 
-    // Finalize -> AR/Revenue (10,000)
+    await expect(
+      withTenant(tId, async (tx: any) => {
+        await payInvoiceTransaction(tId, inv.id, 4000n, undefined, undefined, tx)
+      }),
+    ).rejects.toThrow(/cannot accept payment/)
+
     await withTenant(tId, async (tx: any) => {
       await finalizeInvoiceTransaction(tId, inv.id, undefined, undefined, tx)
     })
+
+    // Partial payment remains open and only fully settled when the remaining balance is paid
+    await withTenant(tId, async (tx: any) => {
+      await payInvoiceTransaction(tId, inv.id, 4000n, undefined, undefined, tx)
+    })
+
+    const [partialInvoice] = await withTenant(tId, async (tx: any) =>
+      tx.select().from(invoices).where(eq(invoices.id, inv.id)))
+    expect(partialInvoice.status).toBe('open')
+    expect(partialInvoice.amountPaid).toBe(4000n)
 
     const arId = await getAccountId(tId, STANDARD_ACCOUNTS.ACCOUNTS_RECEIVABLE.code)
     const revId = await getAccountId(tId, STANDARD_ACCOUNTS.REVENUE.code)
@@ -136,12 +158,17 @@ describe('m4 invoicing & ledger integration tests', () => {
 
     const arBalanceOpen = await getAccountBalance(tId, arId)
     const revBalanceOpen = await getAccountBalance(tId, revId)
-    expect(arBalanceOpen).toBe(10000n)
+    expect(arBalanceOpen).toBe(6000n)
     expect(revBalanceOpen).toBe(-10000n)
 
-    // Pay -> Cash/AR (10,000)
+    await expect(
+      withTenant(tId, async (tx: any) => {
+        await payInvoiceTransaction(tId, inv.id, 7000n, undefined, undefined, tx)
+      }),
+    ).rejects.toThrow(/cannot exceed outstanding/)
+    // Full remaining payment -> Cash/AR (10,000)
     await withTenant(tId, async (tx: any) => {
-      await payInvoiceTransaction(tId, inv.id, 10000n, undefined, undefined, tx)
+      await payInvoiceTransaction(tId, inv.id, 6000n, undefined, undefined, tx)
     })
 
     const cashBalance = await getAccountBalance(tId, cashId)
@@ -157,6 +184,34 @@ describe('m4 invoicing & ledger integration tests', () => {
     const creditLiability = await getAccountBalance(tId, creditId)
     expect(creditLiability).toBe(-2000n)
   }, 15000)
+
+  it('voids only the remaining unpaid amount after a partial payment', async () => {
+    const tId = randomUUID()
+    await setupTenantAndAccounts(tId)
+    const [customer] = await withTenant(tId, async tx =>
+      tx.insert(customers).values({
+        tenantId: tId,
+        email: 'partial-void@invoice.com',
+        name: 'Partial Void',
+      }).returning({ id: customers.id }))
+    const [inv] = await withTenant(tId, async tx =>
+      tx.insert(invoices).values({
+        tenantId: tId,
+        customerId: customer.id,
+        currency: 'usd',
+        amountDue: 10000n,
+        status: 'draft',
+      }).returning({ id: invoices.id }))
+    await withTenant(tId, async (tx) => {
+      await finalizeInvoiceTransaction(tId, inv.id, undefined, undefined, tx)
+      await payInvoiceTransaction(tId, inv.id, 4000n, undefined, undefined, tx)
+      await voidInvoiceTransaction(tId, inv.id, undefined, undefined, tx)
+    })
+    const arId = await getAccountId(tId, STANDARD_ACCOUNTS.ACCOUNTS_RECEIVABLE.code)
+    const revId = await getAccountId(tId, STANDARD_ACCOUNTS.REVENUE.code)
+    expect(await getAccountBalance(tId, arId)).toBe(0n)
+    expect(await getAccountBalance(tId, revId)).toBe(-4000n)
+  })
 
   it('records refund transaction (debit Revenue, credit Cash)', async () => {
     const tId = randomUUID()

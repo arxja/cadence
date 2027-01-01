@@ -3,30 +3,10 @@ import { withTenant } from '@cadence/db'
 import { webhookInbox } from '@cadence/db/src/schema'
 import { verifyWebhookSignature } from '@cadence/provider-sim'
 import { Hono } from 'hono'
-import { z } from 'zod'
 import { prepareJson } from '../lib/money-codec'
 import { parseIsoDate } from '../lib/time'
 import { processWebhookInboxItem } from './processor'
-
-const webhookPayloadSchema = z.object({
-  eventId: z.string().min(1),
-  eventType: z.enum([
-    'charge.pending',
-    'charge.succeeded',
-    'charge.failed',
-    'refund.succeeded',
-  ]),
-  tenantId: z.string().min(1),
-  invoiceId: z.string().min(1).optional(),
-  providerChargeId: z.string().min(1).optional(),
-  amount: z.union([
-    z.string(),
-    z.number(),
-  ]).optional(),
-  currency: z.string().min(1).optional(),
-  occurredAt: z.string().min(1).optional(),
-  data: z.record(z.string(), z.unknown()).optional(),
-}).passthrough()
+import { webhookPayloadSchema } from './schema'
 
 export function createWebhookRouter(deps: { clock: Clock, webhookSecret: string }) {
   const app = new Hono()
@@ -53,7 +33,11 @@ export function createWebhookRouter(deps: { clock: Clock, webhookSecret: string 
     }
 
     const payload = parsed.data
-    const { tenantId, eventId, eventType } = payload
+    const tenantId = payload.tenantId
+    if (!tenantId) {
+      return c.json({ error: 'invalid_payload', message: 'tenantId is required' }, 400)
+    }
+    const { eventId, eventType } = payload
 
     const occurredAt = payload.occurredAt
       ? parseIsoDate(payload.occurredAt)

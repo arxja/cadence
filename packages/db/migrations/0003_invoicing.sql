@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS invoices (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    customer_id uuid NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,
+    customer_id uuid NOT NULL,
     subscription_id uuid,
     status varchar(32) NOT NULL DEFAULT 'draft',
     currency varchar(3) NOT NULL,
@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS invoices (
     period_end timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT invoices_id_tenant_uq UNIQUE (id, tenant_id)
+    CONSTRAINT invoices_id_tenant_uq UNIQUE (id, tenant_id),
+    FOREIGN KEY (tenant_id, customer_id) REFERENCES customers(tenant_id, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS invoices_tenant_idx ON invoices(tenant_id);

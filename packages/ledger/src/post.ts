@@ -1,5 +1,5 @@
 import type { Clock, Money } from '@cadence/domain'
-import { db } from '@cadence/db'
+import { db, withTenant } from '@cadence/db'
 import { ledgerEntries, ledgerTransactions } from '@cadence/db/src/schema'
 import { SystemClock } from '@cadence/domain'
 
@@ -69,7 +69,7 @@ export async function postTransaction(
   }
 
   if (client === db) {
-    return await db.transaction(async (tx: any) => await executePost(tx))
+    return await withTenant(tenantId, async (tx: any) => await executePost(tx))
   }
   else {
     return await executePost(client)

@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS customers (
     email varchar(255) NOT NULL,
     name varchar(255),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT customers_tenant_email_uq UNIQUE (tenant_id, email)
+    CONSTRAINT customers_tenant_email_uq UNIQUE (tenant_id, email),
+    CONSTRAINT customers_id_tenant_uq UNIQUE (id, tenant_id)
 );
 CREATE INDEX IF NOT EXISTS customers_tenant_idx ON customers(tenant_id);
 
@@ -57,7 +58,7 @@ CREATE INDEX IF NOT EXISTS idempotency_keys_tenant_idx ON idempotency_keys(tenan
 
 CREATE TABLE IF NOT EXISTS webhook_inbox (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     event_id varchar(255) NOT NULL UNIQUE,
     raw_body text NOT NULL,
     status varchar(32) DEFAULT 'pending' NOT NULL,
@@ -72,6 +73,8 @@ BEGIN
     END IF;
 END
 $$;
+
+GRANT app_user TO CURRENT_USER;
 
 GRANT USAGE ON SCHEMA public TO app_user;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
@@ -113,5 +116,5 @@ CREATE POLICY tenant_isolation_idempotency_keys ON idempotency_keys
     WITH CHECK (tenant_id = nullif(current_setting('app.current_tenant_id', true), '')::uuid);
 
 CREATE POLICY tenant_isolation_webhook_inbox ON webhook_inbox
-    USING (tenant_id IS NULL OR tenant_id = nullif(current_setting('app.current_tenant_id', true), '')::uuid)
-    WITH CHECK (tenant_id IS NULL OR tenant_id = nullif(current_setting('app.current_tenant_id', true), '')::uuid);
+    USING (tenant_id = nullif(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = nullif(current_setting('app.current_tenant_id', true), '')::uuid);

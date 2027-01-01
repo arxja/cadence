@@ -1,10 +1,13 @@
 import type { Clock, DerivedPaymentState, PaymentEvent } from '@cadence/domain'
+import type { WebhookEventType, WebhookPayload } from './schema'
 import { withTenant } from '@cadence/db'
 import { invoices, paymentEvents, paymentRefunds, payments, webhookInbox } from '@cadence/db/src/schema'
 import { derivePaymentState, timestampToDate } from '@cadence/domain'
 import { payInvoiceTransaction, recordRefundTransaction } from '@cadence/ledger'
-import { and, eq, lte, or } from 'drizzle-orm'
+import { and, eq, lte, or, sql } from 'drizzle-orm'
+import { errorMessage } from '../lib/errors'
 import { parseIsoDate } from '../lib/time'
+import { webhookEventTypeSchema, webhookPayloadSchema } from './schema'
 
 interface ProcessorDeps {
   clock: Clock
@@ -14,14 +17,39 @@ interface TenantProcessorDeps extends ProcessorDeps {
   tenantId: string
 }
 
+type InvoiceRow = typeof invoices.$inferSelect
+type PaymentRow = typeof payments.$inferSelect
+type PaymentEventRow = typeof paymentEvents.$inferSelect
+type WebhookInboxRow = typeof webhookInbox.$inferSelect
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function payloadString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0
+    ? value
+    : undefined
+}
+
+function payloadAmount(value: unknown): bigint {
+  if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    return BigInt(value)
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    return BigInt(value)
+  }
+  throw new Error('Webhook amount must be an integer string or safe integer')
+}
+
 async function findPaymentForEvent(
   tx: any,
   tenantId: string,
   providerIdempotencyKey: string | undefined,
   providerChargeId: string | undefined,
   invoiceId: string,
-) {
-  let byIdempotencyKey: any
+): Promise<PaymentRow | null> {
+  let byIdempotencyKey: PaymentRow | undefined
   if (providerIdempotencyKey) {
     [byIdempotencyKey] = await tx
       .select()
@@ -33,7 +61,7 @@ async function findPaymentForEvent(
       ))
   }
 
-  let byChargeId: any
+  let byChargeId: PaymentRow | undefined
   if (providerChargeId) {
     [byChargeId] = await tx
       .select()
@@ -56,8 +84,12 @@ async function findPaymentForEvent(
   return byChargeId ?? null
 }
 
-function eventBelongsToPayment(eventRow: any, payment: any, providerChargeId?: string): boolean {
-  const eventIdempotencyKey = eventRow.payload?.data?.idempotencyKey
+function eventBelongsToPayment(eventRow: PaymentEventRow, payment: PaymentRow, providerChargeId?: string): boolean {
+  const eventPayload: unknown = eventRow.payload
+  const eventData = isRecord(eventPayload) && isRecord(eventPayload.data)
+    ? eventPayload.data
+    : undefined
+  const eventIdempotencyKey = payloadString(eventData?.idempotencyKey)
   return eventRow.paymentId === payment.id
     || (!!providerChargeId && eventRow.providerChargeId === providerChargeId)
     || (!!payment.providerChargeId && eventRow.providerChargeId === payment.providerChargeId)
@@ -68,7 +100,7 @@ async function loadInvoiceEvents(
   tx: any,
   tenantId: string,
   invoiceId: string,
-  payment: any,
+  payment: PaymentRow,
   providerChargeId?: string,
 ): Promise<PaymentEvent[]> {
   const rows = await tx
@@ -76,7 +108,7 @@ async function loadInvoiceEvents(
     .from(paymentEvents)
     .where(and(eq(paymentEvents.tenantId, tenantId), eq(paymentEvents.invoiceId, invoiceId)))
 
-  return rows.filter((row: any) => eventBelongsToPayment(row, payment, providerChargeId)).map((row: any) => ({
+  return rows.filter((row: PaymentEventRow) => eventBelongsToPayment(row, payment, providerChargeId)).map((row: PaymentEventRow) => ({
     eventId: row.eventId,
     eventType: row.eventType,
     paymentId: row.paymentId ?? undefined,
@@ -95,8 +127,8 @@ async function applyChargeSettlement(params: {
   tenantId: string
   invoiceId: string
   providerChargeId: string | undefined
-  invoice: any
-  payment: any
+  invoice: InvoiceRow
+  payment: PaymentRow
   derived: DerivedPaymentState
   clock: Clock
 }): Promise<boolean> {
@@ -142,7 +174,7 @@ async function applyRefundSettlements(params: {
   tx: any
   tenantId: string
   invoiceId: string
-  payment: any
+  payment: PaymentRow
   providerChargeId: string | undefined
   derived: DerivedPaymentState
   clock: Clock
@@ -172,7 +204,10 @@ async function applyRefundSettlements(params: {
       continue
     }
 
-    const eventPayload = eventRow.payload as any
+    const eventPayload: unknown = eventRow.payload
+    const eventData = isRecord(eventPayload) && isRecord(eventPayload.data)
+      ? eventPayload.data
+      : undefined
 
     const ledgerTxId = await recordRefundTransaction(
       tenantId,
@@ -188,7 +223,7 @@ async function applyRefundSettlements(params: {
       tenantId,
       paymentId: payment.id,
       invoiceId,
-      providerRefundId: eventPayload?.data?.refundId ?? null,
+      providerRefundId: payloadString(eventData?.refundId) ?? null,
       sourceEventId: refundEventId,
       amount: BigInt(eventRow.amount),
       currency: eventRow.currency,
@@ -211,6 +246,54 @@ async function applyRefundSettlements(params: {
   }
 }
 
+type EventValidation = { status: 'ready' | 'deferred' } | { status: 'rejected', reason: string }
+
+async function validatePaymentEvent(params: {
+  tx: any
+  tenantId: string
+  invoiceId: string
+  invoice: InvoiceRow
+  payment: PaymentRow
+  eventType: string
+  amount: bigint
+  currency: string
+}): Promise<EventValidation> {
+  const { tx, tenantId, invoiceId, invoice, payment, eventType, amount, currency } = params
+
+  if (currency !== invoice.currency || currency !== payment.currency) {
+    return { status: 'rejected', reason: 'Webhook currency does not match invoice and payment currency' }
+  }
+
+  if (eventType !== 'refund.succeeded') {
+    return amount === payment.amount
+      ? { status: 'ready' }
+      : { status: 'rejected', reason: 'Webhook amount does not match payment amount' }
+  }
+
+  if (amount <= 0n || amount > payment.amount) {
+    return { status: 'rejected', reason: 'Webhook refund amount is outside the payment amount' }
+  }
+
+  const [refundTotal] = await tx
+    .select({
+      total: sql<string>`coalesce(sum(${paymentRefunds.amount}), 0)`,
+    })
+    .from(paymentRefunds)
+    .where(and(
+      eq(paymentRefunds.tenantId, tenantId),
+      eq(paymentRefunds.invoiceId, invoiceId),
+    ))
+
+  const alreadyRefunded = BigInt(refundTotal?.total ?? '0')
+  if (amount <= BigInt(invoice.amountPaid) - alreadyRefunded) {
+    return { status: 'ready' }
+  }
+  // A refund can arrive before the corresponding charge is settled.
+  return invoice.status === 'paid'
+    ? { status: 'rejected', reason: 'Webhook refund amount exceeds the remaining paid amount' }
+    : { status: 'deferred' }
+}
+
 export async function settleInboxItem(
   tx: any,
   tenantId: string,
@@ -219,29 +302,39 @@ export async function settleInboxItem(
 ): Promise<boolean> {
   const { clock } = deps
 
-  const [item] = await tx
+  const [item]: [WebhookInboxRow | undefined] = await tx
     .select()
     .from(webhookInbox)
     .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
 
-  if (!item || item.status === 'processed') {
+  if (!item || item.status === 'processed' || item.status === 'rejected') {
     return false
   }
 
-  const payload = item.payload as any
-  if (!payload) {
-    throw new Error('Webhook payload missing')
+  const payloadResult = webhookPayloadSchema.safeParse(item.payload)
+  if (!payloadResult.success) {
+    throw new Error(`Invalid stored webhook payload: ${payloadResult.error.message}`)
   }
+  const payload: WebhookPayload = payloadResult.data
 
-  const eventId = payload.eventId ?? item.eventId
-  const eventType = payload.eventType ?? item.eventType
-  const invoiceId = payload.invoiceId ?? payload.data?.invoiceId
-  const amount = BigInt(payload.amount ?? payload.data?.amount ?? 0)
-  const currency = payload.currency ?? payload.data?.currency ?? 'USD'
-  const providerChargeId = payload.providerChargeId ?? payload.data?.chargeId
+  const eventId = payload.eventId || item.eventId
+  const eventTypeResult = webhookEventTypeSchema.safeParse(payload.eventType ?? item.eventType)
+  if (!eventTypeResult.success) {
+    throw new Error('Webhook event type missing or invalid')
+  }
+  const eventType: WebhookEventType = eventTypeResult.data
+  if (!eventType) {
+    throw new Error('Webhook event type missing')
+  }
+  const data = payload.data
+  const invoiceId = payload.invoiceId ?? payloadString(data?.invoiceId)
+  const rawAmount = payload.amount ?? data?.amount ?? '0'
+  const amount = payloadAmount(rawAmount)
+  const currency = payload.currency ?? payloadString(data?.currency) ?? 'USD'
+  const providerChargeId = payload.providerChargeId ?? payloadString(data?.chargeId)
   const providerIdempotencyKey = eventType === 'refund.succeeded'
     ? undefined
-    : payload.idempotencyKey ?? payload.data?.idempotencyKey
+    : payload.idempotencyKey ?? payloadString(data?.idempotencyKey)
   const occurredAt = payload.occurredAt
     ? parseIsoDate(payload.occurredAt)
     : (item.occurredAt ?? clock.now())
@@ -250,11 +343,12 @@ export async function settleInboxItem(
     throw new Error('Webhook payload missing invoiceId')
   }
 
-  const [invoice] = await tx
+  const invoiceRows: InvoiceRow[] = await tx
     .select()
     .from(invoices)
     .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
     .for('update')
+  const [invoice] = invoiceRows
 
   if (!invoice) {
     return false
@@ -265,7 +359,7 @@ export async function settleInboxItem(
     .from(webhookInbox)
     .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
 
-  if (!currentItem || currentItem.status === 'processed') {
+  if (!currentItem || currentItem.status === 'processed' || currentItem.status === 'rejected') {
     return false
   }
 
@@ -278,6 +372,27 @@ export async function settleInboxItem(
   )
 
   if (!payment) {
+    return false
+  }
+
+  const validation = await validatePaymentEvent({
+    tx,
+    tenantId,
+    invoiceId,
+    invoice,
+    payment,
+    eventType,
+    amount,
+    currency,
+  })
+  if (validation.status === 'deferred') {
+    return false
+  }
+  if (validation.status === 'rejected') {
+    await tx
+      .update(webhookInbox)
+      .set({ status: 'rejected', lastError: validation.reason, nextRetryAt: null })
+      .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
     return false
   }
 
@@ -345,14 +460,14 @@ export async function processWebhookInboxItem(
       await settleInboxItem(tx, tenantId, inboxId, { clock })
     })
   }
-  catch (err: any) {
+  catch (err: unknown) {
     await withTenant(tenantId, async (tx: any) => {
       const [item] = await tx
         .select()
         .from(webhookInbox)
         .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
 
-      if (!item) {
+      if (!item || item.status === 'processed' || item.status === 'rejected') {
         return
       }
 
@@ -365,9 +480,13 @@ export async function processWebhookInboxItem(
           status: 'failed',
           attempts,
           nextRetryAt,
-          lastError: err.message,
+          lastError: errorMessage(err),
         })
-        .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
+        .where(and(
+          eq(webhookInbox.id, inboxId),
+          eq(webhookInbox.tenantId, tenantId),
+          or(eq(webhookInbox.status, 'pending'), eq(webhookInbox.status, 'failed')),
+        ))
     })
     throw err
   }
@@ -380,7 +499,7 @@ export async function drainPendingWebhooks(
   const { clock } = deps
 
   const pendingIds: string[] = await withTenant(tenantId, async (tx: any) => {
-    const rows = await tx
+    const rows: { id: string }[] = await tx
       .select({ id: webhookInbox.id })
       .from(webhookInbox)
       .where(and(
@@ -390,13 +509,18 @@ export async function drainPendingWebhooks(
           and(eq(webhookInbox.status, 'failed'), lte(webhookInbox.nextRetryAt, clock.now())),
         ),
       ))
-    return rows.map((row: any) => row.id as string)
+    return rows.map(row => row.id)
   })
 
   let processed = 0
   for (const inboxId of pendingIds) {
-    await processWebhookInboxItem(inboxId, { clock, tenantId })
-    processed++
+    try {
+      await processWebhookInboxItem(inboxId, { clock, tenantId })
+      processed++
+    }
+    catch (error) {
+      console.error('Webhook inbox processing failed:', { tenantId, inboxId, error })
+    }
   }
   return processed
 }

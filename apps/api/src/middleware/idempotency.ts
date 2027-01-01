@@ -13,8 +13,13 @@ export class IdempotencyInProgressError extends Error {
 
 export interface IdempotentResult<T> {
   status: number
-  body: T
+  body: T | IdempotencyKeyReuseBody
   replayed: boolean
+}
+
+export interface IdempotencyKeyReuseBody {
+  error: 'idempotency_key_reuse'
+  message: string
 }
 
 export function canonicalJson(obj: unknown): string {
@@ -75,7 +80,7 @@ export async function executeIdempotent<T>(params: {
     if (existing.requestHash !== requestHash) {
       return {
         status: 409,
-        body: { error: 'idempotency_key_reuse', message: 'Idempotency key reused with different request payload' } as any,
+        body: { error: 'idempotency_key_reuse', message: 'Idempotency key reused with different request payload' },
         replayed: false,
       }
     }
@@ -84,11 +89,13 @@ export async function executeIdempotent<T>(params: {
       throw new IdempotencyInProgressError()
     }
 
+    if (existing.response === null) {
+      throw new Error('Stored idempotency response is missing')
+    }
+
     return {
       status: existing.statusCode,
-      body: existing.response
-        ? JSON.parse(existing.response)
-        : null,
+      body: JSON.parse(existing.response) as T,
       replayed: true,
     }
   }

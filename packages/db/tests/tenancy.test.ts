@@ -1,5 +1,5 @@
 import { db, withTenant } from '@cadence/db'
-import { customers, plans, prices, tenants } from '@cadence/db/src/schema'
+import { customers, invoices, plans, prices, tenants } from '@cadence/db/src/schema'
 import { describe, expect, it } from 'vitest'
 
 describe('m2 tenancy and catalog RLS tests', () => {
@@ -96,5 +96,40 @@ describe('m2 tenancy and catalog RLS tests', () => {
         })
       }),
     ).rejects.toThrow()
+  })
+
+  it('rejects cross-tenant customer references on invoices', async () => {
+    const [customerA] = await withTenant(tenantAId, async (tx: any) =>
+      tx.insert(customers).values({
+        tenantId: tenantAId,
+        email: 'composite-a@a.com',
+      }).returning({ id: customers.id }))
+    const [customerB] = await withTenant(tenantBId, async (tx: any) =>
+      tx.insert(customers).values({
+        tenantId: tenantBId,
+        email: 'composite-b@b.com',
+      }).returning({ id: customers.id }))
+
+    await expect(
+      withTenant(tenantAId, async (tx: any) =>
+        tx.insert(invoices).values({
+          tenantId: tenantAId,
+          customerId: customerB.id,
+          currency: 'USD',
+          amountDue: 1000n,
+          status: 'draft',
+        })),
+    ).rejects.toThrow()
+
+    await expect(
+      withTenant(tenantAId, async (tx: any) =>
+        tx.insert(invoices).values({
+          tenantId: tenantAId,
+          customerId: customerA.id,
+          currency: 'USD',
+          amountDue: 1000n,
+          status: 'draft',
+        })),
+    ).resolves.toBeDefined()
   })
 })
