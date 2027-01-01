@@ -1,5 +1,6 @@
 import type { Clock, Money } from '@cadence/domain'
 import type { ProviderSim } from '@cadence/provider-sim'
+import type { IdempotentResult } from '../middleware/idempotency'
 import { createHash } from 'node:crypto'
 import { db, withTenant } from '@cadence/db'
 import { invoices, payments } from '@cadence/db/src/schema'
@@ -7,6 +8,26 @@ import { payInvoiceTransaction } from '@cadence/ledger'
 import { and, eq, inArray } from 'drizzle-orm'
 import { prepareJson } from '../lib/money-codec'
 import { executeIdempotent } from '../middleware/idempotency'
+
+export type ChargeResponse
+  = | { error: 'invoice_not_found' }
+    | { error: 'invalid_invoice_status', status: string }
+    | { error: 'amount_mismatch', expectedAmount: string }
+    | { error: 'currency_mismatch', expectedCurrency: string }
+    | { paymentId: string | undefined, status: 'succeeded', chargeId: string | undefined, amount: string, currency: string }
+    | { paymentId: string | undefined, status: 'failed', declineCode: string }
+    | { paymentId: string | undefined, status: 'unknown', clientRef: string, reason: string }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function stringProperty(value: unknown, key: string, fallback: string): string {
+  if (!isRecord(value))
+    return fallback
+  const property = value[key]
+  return typeof property === 'string' ? property : fallback
+}
 
 function providerKeyForAttempt(tenantId: string, invoiceId: string, attempt: number): string {
   const digest = createHash('sha256')
@@ -24,7 +45,7 @@ export async function chargeInvoice(params: {
   clock: Clock
   provider: ProviderSim
   client?: any
-}): Promise<{ status: number, body: any }> {
+}): Promise<IdempotentResult<ChargeResponse>> {
   const { tenantId, invoiceId, idempotencyKey, amount, currency, clock, provider, client = db } = params
 
   const executeAction = async (tx: any) => {
@@ -38,7 +59,7 @@ export async function chargeInvoice(params: {
       },
       clock,
       tx,
-      execute: async (): Promise<{ status: number, body: any }> => {
+      execute: async (): Promise<{ status: number, body: ChargeResponse }> => {
         const [inv] = await tx
           .select()
           .from(invoices)
@@ -82,14 +103,14 @@ export async function chargeInvoice(params: {
             }
           }
 
-          const providerPayload = existingActivePayment.providerPayload as any
+          const providerPayload: unknown = existingActivePayment.providerPayload
           return {
             status: 202,
             body: {
               paymentId: existingActivePayment.id,
               status: 'unknown',
-              clientRef: providerPayload?.clientRef ?? existingActivePayment.idempotencyKey,
-              reason: providerPayload?.reason ?? 'provider_timeout',
+              clientRef: stringProperty(providerPayload, 'clientRef', existingActivePayment.idempotencyKey),
+              reason: stringProperty(providerPayload, 'reason', 'provider_timeout'),
             },
           }
         }
