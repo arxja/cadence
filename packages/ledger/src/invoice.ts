@@ -1,10 +1,23 @@
-import type { Clock, Money } from '@cadence/domain'
-import { db } from '@cadence/db'
+import type { Clock, InvoiceState, Money } from '@cadence/domain'
+import { db, withTenant } from '@cadence/db'
 import { creditNotes, invoices, ledgerAccounts, paymentRefunds } from '@cadence/db/src/schema'
-import { SystemClock, transitionInvoice } from '@cadence/domain'
+import { createMoney, SystemClock, transitionInvoice } from '@cadence/domain'
 import { and, eq, sql } from 'drizzle-orm'
 import { STANDARD_ACCOUNTS } from './chart-of-accounts'
 import { postTransaction } from './post'
+
+function storedInvoiceState(value: string): InvoiceState {
+  switch (value) {
+    case 'draft':
+    case 'open':
+    case 'paid':
+    case 'void':
+    case 'uncollectible':
+      return value
+    default:
+      throw new Error(`Unknown invoice state: ${value}`)
+  }
+}
 
 async function getAccountByNameOrCode(tenantId: string, code: string, tx: any) {
   const [account] = await tx
@@ -35,7 +48,7 @@ export async function finalizeInvoiceTransaction(
       throw new Error(`Invoice ${invoiceId} not found`)
     }
 
-    const nextStatus = transitionInvoice(inv.status as any, 'finalize')
+    const nextStatus = transitionInvoice(storedInvoiceState(inv.status), 'finalize')
 
     await tx
       .update(invoices)
@@ -64,7 +77,7 @@ export async function finalizeInvoiceTransaction(
   }
 
   if (client === db) {
-    return await db.transaction(async (tx: any) => await executeFinalize(tx))
+    return await withTenant(tenantId, async (tx: any) => await executeFinalize(tx))
   }
   else {
     return await executeFinalize(client)
@@ -89,8 +102,24 @@ export async function payInvoiceTransaction(
       throw new Error(`Invoice ${invoiceId} not found`)
     }
 
-    const nextStatus = transitionInvoice(inv.status as any, 'pay')
+    const currentStatus = storedInvoiceState(inv.status)
+    if (currentStatus !== 'open' && currentStatus !== 'uncollectible') {
+      throw new Error(`Invoice ${invoiceId} with status ${inv.status} cannot accept payment`)
+    }
+
+    if (amountPaid <= 0n) {
+      throw new Error('Payment amount must be positive')
+    }
+
+    const outstandingAmount = inv.amountDue - inv.amountPaid
+    if (amountPaid > outstandingAmount) {
+      throw new Error('Payment amount cannot exceed outstanding invoice amount')
+    }
+
     const newAmountPaid = inv.amountPaid + amountPaid
+    const nextStatus = newAmountPaid === inv.amountDue
+      ? transitionInvoice(currentStatus, 'pay')
+      : inv.status
 
     await tx
       .update(invoices)
@@ -120,7 +149,7 @@ export async function payInvoiceTransaction(
   }
 
   if (client === db) {
-    return await db.transaction(async (tx: any) => await executePay(tx))
+    return await withTenant(tenantId, async (tx: any) => await executePay(tx))
   }
   else {
     return await executePay(client)
@@ -144,7 +173,11 @@ export async function voidInvoiceTransaction(
       throw new Error(`Invoice ${invoiceId} not found`)
     }
 
-    const nextStatus = transitionInvoice(inv.status as any, 'void')
+    const nextStatus = transitionInvoice(storedInvoiceState(inv.status), 'void')
+    const remainingAmount = createMoney(BigInt(inv.amountDue) - BigInt(inv.amountPaid))
+    if (remainingAmount <= 0n) {
+      throw new Error(`Invoice ${invoiceId} has no remaining unpaid amount`)
+    }
 
     await tx
       .update(invoices)
@@ -161,8 +194,8 @@ export async function voidInvoiceTransaction(
       tenantId,
       `Void invoice ${invoiceId}`,
       [
-        { accountId: revId, direction: 'debit', amount: inv.amountDue },
-        { accountId: arId, direction: 'credit', amount: inv.amountDue },
+        { accountId: revId, direction: 'debit', amount: remainingAmount },
+        { accountId: arId, direction: 'credit', amount: remainingAmount },
       ],
       effectiveAt,
       clock,
@@ -173,7 +206,7 @@ export async function voidInvoiceTransaction(
   }
 
   if (client === db) {
-    return await db.transaction(async (tx: any) => await executeVoid(tx))
+    return await withTenant(tenantId, async (tx: any) => await executeVoid(tx))
   }
   else {
     return await executeVoid(client)
@@ -197,7 +230,11 @@ export async function markInvoiceUncollectibleTransaction(
       throw new Error(`Invoice ${invoiceId} not found`)
     }
 
-    const nextStatus = transitionInvoice(inv.status as any, 'mark_uncollectible')
+    const nextStatus = transitionInvoice(storedInvoiceState(inv.status), 'mark_uncollectible')
+    const remainingAmount = createMoney(BigInt(inv.amountDue) - BigInt(inv.amountPaid))
+    if (remainingAmount <= 0n) {
+      throw new Error(`Invoice ${invoiceId} has no remaining unpaid amount`)
+    }
 
     await tx
       .update(invoices)
@@ -214,8 +251,8 @@ export async function markInvoiceUncollectibleTransaction(
       tenantId,
       `Mark invoice ${invoiceId} uncollectible`,
       [
-        { accountId: badDebtId, direction: 'debit', amount: inv.amountDue },
-        { accountId: arId, direction: 'credit', amount: inv.amountDue },
+        { accountId: badDebtId, direction: 'debit', amount: remainingAmount },
+        { accountId: arId, direction: 'credit', amount: remainingAmount },
       ],
       effectiveAt,
       clock,
@@ -226,7 +263,7 @@ export async function markInvoiceUncollectibleTransaction(
   }
 
   if (client === db) {
-    return await db.transaction(async (tx: any) => await executeUncollectible(tx))
+    return await withTenant(tenantId, async (tx: any) => await executeUncollectible(tx))
   }
   else {
     return await executeUncollectible(client)
@@ -250,6 +287,34 @@ export async function issueCreditNoteTransaction(
 
     if (!inv) {
       throw new Error(`Invoice ${invoiceId} not found`)
+    }
+
+    if (inv.status === 'draft') {
+      throw new Error('Cannot issue a credit note for a draft invoice')
+    }
+    if (inv.status === 'void') {
+      throw new Error('Cannot issue a credit note for a void invoice')
+    }
+    if (amount <= 0n) {
+      throw new Error('Credit note amount must be positive')
+    }
+
+    const [creditTotal] = await tx
+      .select({
+        total: sql<string>`coalesce(sum(${creditNotes.amount}), 0)`,
+      })
+      .from(creditNotes)
+      .where(and(
+        eq(creditNotes.tenantId, tenantId),
+        eq(creditNotes.invoiceId, invoiceId),
+      ))
+
+    const alreadyCredited = BigInt(creditTotal?.total ?? '0')
+    const eligibleAmount = inv.status === 'paid'
+      ? inv.amountPaid
+      : inv.amountDue - inv.amountPaid
+    if (amount > eligibleAmount - alreadyCredited) {
+      throw new Error('Credit note amount cannot exceed remaining invoice amount')
     }
 
     await tx.insert(creditNotes).values({
@@ -285,7 +350,7 @@ export async function issueCreditNoteTransaction(
   }
 
   if (client === db) {
-    return await db.transaction(async (tx: any) => await executeCreditNote(tx))
+    return await withTenant(tenantId, async (tx: any) => await executeCreditNote(tx))
   }
   else {
     return await executeCreditNote(client)
@@ -356,7 +421,7 @@ export async function recordRefundTransaction(
   }
 
   if (client === db) {
-    return await db.transaction(async (tx: any) => await executeRefund(tx))
+    return await withTenant(tenantId, async (tx: any) => await executeRefund(tx))
   }
   else {
     return await executeRefund(client)
