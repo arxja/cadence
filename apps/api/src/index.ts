@@ -4,7 +4,9 @@ import { createServer } from 'node:http'
 import process from 'node:process'
 import { SystemClock } from '@cadence/domain'
 import { ProviderSim } from '@cadence/provider-sim'
+import { db, runMigrations, tenants } from '@cadence/db'
 import { createApp } from './app'
+import { drainPendingWebhooks } from './webhooks/processor'
 
 const webhookSecret = process.env.WEBHOOK_SECRET
 if (!webhookSecret)
@@ -76,6 +78,39 @@ const server = createServer((request, response) => {
   void handleRequest(request, response)
 })
 
-server.listen(port, () => {
-  process.stdout.write(`Cadence API listening on http://localhost:${port}\n`)
+let draining = false
+
+async function drainAllPendingWebhooks(): Promise<void> {
+  if (draining)
+    return
+  draining = true
+  try {
+    const tenantRows = await db.select({ id: tenants.id }).from(tenants)
+    for (const tenant of tenantRows) {
+      await drainPendingWebhooks(tenant.id, { clock })
+    }
+  }
+  finally {
+    draining = false
+  }
+}
+
+async function start(): Promise<void> {
+  await runMigrations()
+
+  const drainer = setInterval(() => {
+    void drainAllPendingWebhooks()
+  }, 5000)
+  drainer.unref()
+
+  await drainAllPendingWebhooks()
+
+  server.listen(port, () => {
+    process.stdout.write(`Cadence API listening on http://localhost:${port}\n`)
+  })
+}
+
+start().catch((error) => {
+  console.error('Failed to start Cadence API:', error)
+  process.exit(1)
 })
