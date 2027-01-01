@@ -25,6 +25,7 @@ export const customers = pgTable('customers', {
 }, table => [
   index('customers_tenant_idx').on(table.tenantId),
   unique('customers_tenant_email_uq').on(table.tenantId, table.email),
+  unique('customers_id_tenant_uq').on(table.id, table.tenantId),
 ])
 
 export const plans = pgTable('plans', {
@@ -72,7 +73,7 @@ export const idempotencyKeys = pgTable('idempotency_keys', {
 
 export const webhookInbox = pgTable('webhook_inbox', {
   id: uuid('id').primaryKey().defaultRandom(),
-  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
   eventId: varchar('event_id', { length: 255 }).notNull(),
   eventType: varchar('event_type', { length: 128 }),
   payload: jsonb('payload'),
@@ -92,7 +93,7 @@ export const webhookInbox = pgTable('webhook_inbox', {
 export const invoices = pgTable('invoices', {
   id: uuid('id').primaryKey().defaultRandom(),
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
-  customerId: uuid('customer_id').notNull().references(() => customers.id, { onDelete: 'restrict' }),
+  customerId: uuid('customer_id').notNull(),
   subscriptionId: uuid('subscription_id'),
   status: varchar('status', { length: 32 }).notNull().default('draft'),
   currency: varchar('currency', { length: 3 }).notNull(),
@@ -107,6 +108,10 @@ export const invoices = pgTable('invoices', {
   index('invoices_tenant_idx').on(table.tenantId),
   index('invoices_customer_idx').on(table.customerId),
   unique('invoices_id_tenant_uq').on(table.id, table.tenantId),
+  foreignKey({
+    columns: [table.tenantId, table.customerId],
+    foreignColumns: [customers.tenantId, customers.id],
+  }).onDelete('restrict'),
 ])
 
 export const payments = pgTable('payments', {
@@ -275,6 +280,7 @@ export const creditNotes = pgTable('credit_notes', {
 }, table => [
   index('credit_notes_tenant_idx').on(table.tenantId),
   index('credit_notes_invoice_idx').on(table.invoiceId),
+  check('credit_notes_amount_positive', sql`${table.amount} > 0`),
   foreignKey({
     columns: [table.tenantId, table.invoiceId],
     foreignColumns: [invoices.tenantId, invoices.id],

@@ -29,6 +29,20 @@
       "when": 1700000003000,
       "tag": "0004_payments_and_webhooks",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1700000004000,
+      "tag": "0005_security_and_integrity",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1700000005000,
+      "tag": "0006_credit_note_integrity",
+      "breakpoints": true
     }
   ]
 }
