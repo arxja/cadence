@@ -1,6 +1,8 @@
 import type { Clock, Money } from '@cadence/domain'
+import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import type { ProviderSim } from '@cadence/provider-sim'
 import { Hono } from 'hono'
+import { errorMessage } from '../lib/errors'
 import { jsonToMoney } from '../lib/money-codec'
 import { chargeInvoice } from '../services/charge'
 
@@ -33,8 +35,8 @@ export function createChargesRouter(deps: { clock: Clock, provider: ProviderSim 
         ? bodyRecord.currency
         : 'USD'
     }
-    catch (err: any) {
-      return c.json({ error: 'invalid_money', message: err.message }, 400)
+    catch (err: unknown) {
+      return c.json({ error: 'invalid_money', message: errorMessage(err) }, 400)
     }
 
     try {
@@ -48,14 +50,14 @@ export function createChargesRouter(deps: { clock: Clock, provider: ProviderSim 
         provider: deps.provider,
       })
 
-      return c.json(result.body, result.status as any)
+      return c.json(result.body, result.status as ContentfulStatusCode)
     }
-    catch (err: any) {
+    catch (err: unknown) {
       console.error('Charge route error:', err)
-      if (err.name === 'IdempotencyInProgressError') {
+      if (err instanceof Error && err.name === 'IdempotencyInProgressError') {
         return c.json({ error: 'idempotency_in_progress' }, 409)
       }
-      return c.json({ error: 'internal_error', message: err.message }, 500)
+      return c.json({ error: 'internal_error', message: errorMessage(err) }, 500)
     }
   })
 
