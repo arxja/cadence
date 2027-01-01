@@ -3,6 +3,7 @@ import type { ProviderSim } from '@cadence/provider-sim'
 import { withTenant } from '@cadence/db'
 import { reconciliationRuns as reconciliationRunsTable, webhookInbox } from '@cadence/db/src/schema'
 import { and, eq, lte, or } from 'drizzle-orm'
+import { errorMessage } from '../lib/errors'
 import { prepareJson } from '../lib/money-codec'
 import { parseIsoDate } from '../lib/time'
 import { settleInboxItem } from '../webhooks/processor'
@@ -81,13 +82,15 @@ export async function runReconciliation(params: {
 
       return { runId, eventsScanned, paymentsReconciled }
     }
-    catch (err: any) {
+    catch (err: unknown) {
       await tx
         .update(reconciliationRunsTable)
         .set({
           status: 'failed',
           completedAt: clock.now(),
-          summary: { error: err.message },
+          summary: {
+            error: errorMessage(err),
+          },
         })
         .where(eq(reconciliationRunsTable.id, runId))
       throw err

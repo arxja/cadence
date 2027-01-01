@@ -85,6 +85,9 @@ describe('reconciliation & Drills 2 & 4 Integration', () => {
       provider,
     })
     expect(chargeRes.status).toEqual(200)
+    if (!('chargeId' in chargeRes.body) || !chargeRes.body.chargeId) {
+      throw new Error('Expected successful charge response')
+    }
 
     await provider.refund({
       tenantId: tId,
