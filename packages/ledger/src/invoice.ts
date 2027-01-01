@@ -1,7 +1,7 @@
 import type { Clock, InvoiceState, Money } from '@cadence/domain'
 import { db, withTenant } from '@cadence/db'
-import { creditNotes, invoices, ledgerAccounts, paymentRefunds } from '@cadence/db/src/schema'
-import { createMoney, SystemClock, transitionInvoice } from '@cadence/domain'
+import { creditNotes, invoices, ledgerAccounts, ledgerEntries, ledgerTransactions, paymentRefunds } from '@cadence/db/src/schema'
+import { SystemClock, transitionInvoice } from '@cadence/domain'
 import { and, eq, sql } from 'drizzle-orm'
 import { STANDARD_ACCOUNTS } from './chart-of-accounts'
 import { postTransaction } from './post'
@@ -29,6 +29,42 @@ async function getAccountByNameOrCode(tenantId: string, code: string, tx: any) {
     throw new Error(`Ledger account with code ${code} not found for tenant ${tenantId}`)
   }
   return account.id
+}
+
+function creditNoteMemoPrefix(invoiceId: string): string {
+  return `Credit note for invoice ${invoiceId}: `
+}
+
+async function getAllocatedCredits(tenantId: string, invoiceId: string, accountCode: string, tx: any): Promise<Money> {
+  // Historical credit notes use this memo prefix; the posted credit account records their allocation.
+  const [result] = await tx
+    .select({ total: sql<string>`coalesce(sum(${ledgerEntries.amount}), 0)` })
+    .from(ledgerEntries)
+    .innerJoin(ledgerTransactions, and(
+      eq(ledgerEntries.tenantId, ledgerTransactions.tenantId),
+      eq(ledgerEntries.transactionId, ledgerTransactions.id),
+    ))
+    .innerJoin(ledgerAccounts, and(
+      eq(ledgerEntries.tenantId, ledgerAccounts.tenantId),
+      eq(ledgerEntries.accountId, ledgerAccounts.id),
+    ))
+    .where(and(
+      eq(ledgerEntries.tenantId, tenantId),
+      eq(ledgerEntries.direction, 'credit'),
+      eq(ledgerAccounts.code, accountCode),
+      sql`starts_with(${ledgerTransactions.memo}, ${creditNoteMemoPrefix(invoiceId)})`,
+    ))
+
+  return BigInt(result?.total ?? '0')
+}
+
+export async function getInvoiceOutstandingAmount(
+  tenantId: string,
+  invoice: Pick<typeof invoices.$inferSelect, 'id' | 'amountDue' | 'amountPaid'>,
+  tx: any,
+): Promise<Money> {
+  const arCredits = await getAllocatedCredits(tenantId, invoice.id, STANDARD_ACCOUNTS.ACCOUNTS_RECEIVABLE.code, tx)
+  return invoice.amountDue - invoice.amountPaid - arCredits
 }
 
 export async function finalizeInvoiceTransaction(
@@ -97,6 +133,7 @@ export async function payInvoiceTransaction(
       .select()
       .from(invoices)
       .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+      .for('update')
 
     if (!inv) {
       throw new Error(`Invoice ${invoiceId} not found`)
@@ -111,13 +148,13 @@ export async function payInvoiceTransaction(
       throw new Error('Payment amount must be positive')
     }
 
-    const outstandingAmount = inv.amountDue - inv.amountPaid
+    const outstandingAmount = await getInvoiceOutstandingAmount(tenantId, inv, tx)
     if (amountPaid > outstandingAmount) {
       throw new Error('Payment amount cannot exceed outstanding invoice amount')
     }
 
     const newAmountPaid = inv.amountPaid + amountPaid
-    const nextStatus = newAmountPaid === inv.amountDue
+    const nextStatus = amountPaid === outstandingAmount
       ? transitionInvoice(currentStatus, 'pay')
       : inv.status
 
@@ -168,13 +205,14 @@ export async function voidInvoiceTransaction(
       .select()
       .from(invoices)
       .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+      .for('update')
 
     if (!inv) {
       throw new Error(`Invoice ${invoiceId} not found`)
     }
 
     const nextStatus = transitionInvoice(storedInvoiceState(inv.status), 'void')
-    const remainingAmount = createMoney(BigInt(inv.amountDue) - BigInt(inv.amountPaid))
+    const remainingAmount = await getInvoiceOutstandingAmount(tenantId, inv, tx)
     if (remainingAmount <= 0n) {
       throw new Error(`Invoice ${invoiceId} has no remaining unpaid amount`)
     }
@@ -225,13 +263,14 @@ export async function markInvoiceUncollectibleTransaction(
       .select()
       .from(invoices)
       .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+      .for('update')
 
     if (!inv) {
       throw new Error(`Invoice ${invoiceId} not found`)
     }
 
     const nextStatus = transitionInvoice(storedInvoiceState(inv.status), 'mark_uncollectible')
-    const remainingAmount = createMoney(BigInt(inv.amountDue) - BigInt(inv.amountPaid))
+    const remainingAmount = await getInvoiceOutstandingAmount(tenantId, inv, tx)
     if (remainingAmount <= 0n) {
       throw new Error(`Invoice ${invoiceId} has no remaining unpaid amount`)
     }
@@ -284,6 +323,7 @@ export async function issueCreditNoteTransaction(
       .select()
       .from(invoices)
       .where(and(eq(invoices.id, invoiceId), eq(invoices.tenantId, tenantId)))
+      .for('update')
 
     if (!inv) {
       throw new Error(`Invoice ${invoiceId} not found`)
@@ -299,21 +339,10 @@ export async function issueCreditNoteTransaction(
       throw new Error('Credit note amount must be positive')
     }
 
-    const [creditTotal] = await tx
-      .select({
-        total: sql<string>`coalesce(sum(${creditNotes.amount}), 0)`,
-      })
-      .from(creditNotes)
-      .where(and(
-        eq(creditNotes.tenantId, tenantId),
-        eq(creditNotes.invoiceId, invoiceId),
-      ))
-
-    const alreadyCredited = BigInt(creditTotal?.total ?? '0')
     const eligibleAmount = inv.status === 'paid'
-      ? inv.amountPaid
-      : inv.amountDue - inv.amountPaid
-    if (amount > eligibleAmount - alreadyCredited) {
+      ? inv.amountPaid - await getAllocatedCredits(tenantId, invoiceId, STANDARD_ACCOUNTS.CUSTOMER_CREDIT.code, tx)
+      : await getInvoiceOutstandingAmount(tenantId, inv, tx)
+    if (amount > eligibleAmount) {
       throw new Error('Credit note amount cannot exceed remaining invoice amount')
     }
 
@@ -336,7 +365,7 @@ export async function issueCreditNoteTransaction(
 
     const txId = await postTransaction(
       tenantId,
-      `Credit note for invoice ${invoiceId}: ${reason}`,
+      creditNoteMemoPrefix(invoiceId) + reason,
       [
         { accountId: revId, direction: 'debit', amount },
         { accountId: creditAccountId, direction: 'credit', amount },

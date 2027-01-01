@@ -246,6 +246,8 @@ async function applyRefundSettlements(params: {
   }
 }
 
+type EventValidation = { status: 'ready' | 'deferred' } | { status: 'rejected', reason: string }
+
 async function validatePaymentEvent(params: {
   tx: any
   tenantId: string
@@ -255,19 +257,21 @@ async function validatePaymentEvent(params: {
   eventType: string
   amount: bigint
   currency: string
-}): Promise<boolean> {
+}): Promise<EventValidation> {
   const { tx, tenantId, invoiceId, invoice, payment, eventType, amount, currency } = params
 
   if (currency !== invoice.currency || currency !== payment.currency) {
-    return false
+    return { status: 'rejected', reason: 'Webhook currency does not match invoice and payment currency' }
   }
 
   if (eventType !== 'refund.succeeded') {
     return amount === payment.amount
+      ? { status: 'ready' }
+      : { status: 'rejected', reason: 'Webhook amount does not match payment amount' }
   }
 
   if (amount <= 0n || amount > payment.amount) {
-    return false
+    return { status: 'rejected', reason: 'Webhook refund amount is outside the payment amount' }
   }
 
   const [refundTotal] = await tx
@@ -281,7 +285,13 @@ async function validatePaymentEvent(params: {
     ))
 
   const alreadyRefunded = BigInt(refundTotal?.total ?? '0')
-  return amount <= BigInt(invoice.amountPaid) - alreadyRefunded
+  if (amount <= BigInt(invoice.amountPaid) - alreadyRefunded) {
+    return { status: 'ready' }
+  }
+  // A refund can arrive before the corresponding charge is settled.
+  return invoice.status === 'paid'
+    ? { status: 'rejected', reason: 'Webhook refund amount exceeds the remaining paid amount' }
+    : { status: 'deferred' }
 }
 
 export async function settleInboxItem(
@@ -297,7 +307,7 @@ export async function settleInboxItem(
     .from(webhookInbox)
     .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
 
-  if (!item || item.status === 'processed') {
+  if (!item || item.status === 'processed' || item.status === 'rejected') {
     return false
   }
 
@@ -349,7 +359,7 @@ export async function settleInboxItem(
     .from(webhookInbox)
     .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
 
-  if (!currentItem || currentItem.status === 'processed') {
+  if (!currentItem || currentItem.status === 'processed' || currentItem.status === 'rejected') {
     return false
   }
 
@@ -365,7 +375,7 @@ export async function settleInboxItem(
     return false
   }
 
-  const validEvent = await validatePaymentEvent({
+  const validation = await validatePaymentEvent({
     tx,
     tenantId,
     invoiceId,
@@ -375,7 +385,14 @@ export async function settleInboxItem(
     amount,
     currency,
   })
-  if (!validEvent) {
+  if (validation.status === 'deferred') {
+    return false
+  }
+  if (validation.status === 'rejected') {
+    await tx
+      .update(webhookInbox)
+      .set({ status: 'rejected', lastError: validation.reason, nextRetryAt: null })
+      .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
     return false
   }
 
@@ -450,7 +467,7 @@ export async function processWebhookInboxItem(
         .from(webhookInbox)
         .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
 
-      if (!item) {
+      if (!item || item.status === 'processed' || item.status === 'rejected') {
         return
       }
 
@@ -465,7 +482,11 @@ export async function processWebhookInboxItem(
           nextRetryAt,
           lastError: errorMessage(err),
         })
-        .where(and(eq(webhookInbox.id, inboxId), eq(webhookInbox.tenantId, tenantId)))
+        .where(and(
+          eq(webhookInbox.id, inboxId),
+          eq(webhookInbox.tenantId, tenantId),
+          or(eq(webhookInbox.status, 'pending'), eq(webhookInbox.status, 'failed')),
+        ))
     })
     throw err
   }
@@ -493,8 +514,13 @@ export async function drainPendingWebhooks(
 
   let processed = 0
   for (const inboxId of pendingIds) {
-    await processWebhookInboxItem(inboxId, { clock, tenantId })
-    processed++
+    try {
+      await processWebhookInboxItem(inboxId, { clock, tenantId })
+      processed++
+    }
+    catch (error) {
+      console.error('Webhook inbox processing failed:', { tenantId, inboxId, error })
+    }
   }
   return processed
 }

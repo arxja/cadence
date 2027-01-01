@@ -2,9 +2,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Buffer } from 'node:buffer'
 import { createServer } from 'node:http'
 import process from 'node:process'
+import { db, runMigrations, tenants } from '@cadence/db'
 import { SystemClock } from '@cadence/domain'
 import { ProviderSim } from '@cadence/provider-sim'
-import { db, runMigrations, tenants } from '@cadence/db'
 import { createApp } from './app'
 import { drainPendingWebhooks } from './webhooks/processor'
 
@@ -89,6 +89,9 @@ async function drainAllPendingWebhooks(): Promise<void> {
     for (const tenant of tenantRows) {
       await drainPendingWebhooks(tenant.id, { clock })
     }
+  }
+  catch (error) {
+    console.error('Webhook drain failed:', error)
   }
   finally {
     draining = false

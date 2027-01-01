@@ -4,7 +4,7 @@ import type { IdempotentResult } from '../middleware/idempotency'
 import { createHash } from 'node:crypto'
 import { db, withTenant } from '@cadence/db'
 import { invoices, payments } from '@cadence/db/src/schema'
-import { payInvoiceTransaction } from '@cadence/ledger'
+import { getInvoiceOutstandingAmount, payInvoiceTransaction } from '@cadence/ledger'
 import { and, eq, inArray } from 'drizzle-orm'
 import { prepareJson } from '../lib/money-codec'
 import { executeIdempotent } from '../middleware/idempotency'
@@ -26,7 +26,9 @@ function stringProperty(value: unknown, key: string, fallback: string): string {
   if (!isRecord(value))
     return fallback
   const property = value[key]
-  return typeof property === 'string' ? property : fallback
+  return typeof property === 'string'
+    ? property
+    : fallback
 }
 
 function providerKeyForAttempt(tenantId: string, invoiceId: string, attempt: number): string {
@@ -115,7 +117,7 @@ export async function chargeInvoice(params: {
           }
         }
 
-        const outstandingAmount = BigInt(inv.amountDue) - BigInt(inv.amountPaid)
+        const outstandingAmount = await getInvoiceOutstandingAmount(tenantId, inv, tx)
         if (amount !== outstandingAmount) {
           return {
             status: 400,
